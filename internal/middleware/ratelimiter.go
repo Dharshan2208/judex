@@ -2,17 +2,18 @@ package middleware
 
 import (
 	"net/http"
+	"net/netip"
 
 	"github.com/Dharshan2208/judex/internal/limiter"
 	"github.com/Dharshan2208/judex/internal/logutil"
 )
 
-func RateLimit(limiter *limiter.RedisManager) func(http.Handler) http.Handler {
+func RateLimit(rl *limiter.RedisManager, trustedProxies ...netip.Prefix) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ip := getClientIP(r)
+			ip := clientIP(r, trustedProxies)
 
-			if !limiter.Allow(ip) {
+			if !rl.Allow(ip) {
 				logutil.Warn(r.Context(), "rate limit exceeded",
 					"client_ip", ip,
 					"path", r.URL.Path,

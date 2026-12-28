@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/Dharshan2208/judex/internal/logutil"
@@ -29,20 +30,26 @@ func (rw *responseWriter) Write(b []byte) (int, error) {
 }
 
 func Logging(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		lrw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+	return LoggingWithTrustedProxies()(next)
+}
 
-		defer func() {
-			logutil.Info(r.Context(), "request completed",
-				"method", r.Method,
-				"path", r.URL.Path,
-				"status", lrw.statusCode,
-				"duration_ms", time.Since(start).Milliseconds(),
-				"client_ip", getClientIP(r),
-			)
-		}()
+func LoggingWithTrustedProxies(trustedProxies ...netip.Prefix) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			lrw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 
-		next.ServeHTTP(lrw, r)
-	})
+			defer func() {
+				logutil.Info(r.Context(), "request completed",
+					"method", r.Method,
+					"path", r.URL.Path,
+					"status", lrw.statusCode,
+					"duration_ms", time.Since(start).Milliseconds(),
+					"client_ip", clientIP(r, trustedProxies),
+				)
+			}()
+
+			next.ServeHTTP(lrw, r)
+		})
+	}
 }
