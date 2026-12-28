@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Dharshan2208/judex/internal/app"
@@ -30,6 +31,65 @@ func TestSubmitHandler(t *testing.T) {
 	t.Run("invalid_json", func(t *testing.T) {
 		application := testApp(t, 10)
 		req := httptest.NewRequest(http.MethodPost, "/run", bytes.NewBufferString("{invalid"))
+		rec := httptest.NewRecorder()
+
+		SubmitHandler(application).ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d", rec.Code)
+		}
+	})
+
+	t.Run("trailing_json", func(t *testing.T) {
+		application := testApp(t, 10)
+		req := httptest.NewRequest(http.MethodPost, "/run", bytes.NewBufferString(`{"language":"python","code":"print(1)"} garbage`))
+		rec := httptest.NewRecorder()
+
+		SubmitHandler(application).ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d", rec.Code)
+		}
+	})
+
+	t.Run("body_too_large", func(t *testing.T) {
+		application := testApp(t, 10)
+		body, _ := json.Marshal(models.RunRequest{Language: "python", Code: strings.Repeat("a", 70<<10)})
+		req := httptest.NewRequest(http.MethodPost, "/run", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+
+		SubmitHandler(application).ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413, got %d", rec.Code)
+		}
+	})
+
+	t.Run("unsupported_language", func(t *testing.T) {
+		application := testApp(t, 10)
+		body, _ := json.Marshal(models.RunRequest{Language: "rust", Code: "fn main() {}"})
+		req := httptest.NewRequest(http.MethodPost, "/run", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+
+		SubmitHandler(application).ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d", rec.Code)
+		}
+	})
+
+	t.Run("empty_language", func(t *testing.T) {
+		application := testApp(t, 10)
+		body, _ := json.Marshal(models.RunRequest{Language: "", Code: "print(1)"})
+		req := httptest.NewRequest(http.MethodPost, "/run", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+
+		SubmitHandler(application).ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d", rec.Code)
+		}
+	})
+
+	t.Run("empty_code", func(t *testing.T) {
+		application := testApp(t, 10)
+		body, _ := json.Marshal(models.RunRequest{Language: "python", Code: "   "})
+		req := httptest.NewRequest(http.MethodPost, "/run", bytes.NewReader(body))
 		rec := httptest.NewRecorder()
 
 		SubmitHandler(application).ServeHTTP(rec, req)
@@ -77,6 +137,17 @@ func TestResultHandlerAndHealth(t *testing.T) {
 	application.Store.Add(context.Background(), job)
 	application.Stats.IncSubmitted()
 	application.Stats.IncCompleted()
+
+	t.Run("result_invalid_id", func(t *testing.T) {
+		for _, target := range []string{"/judex/result/", "/judex/result/a/b"} {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			rec := httptest.NewRecorder()
+			ResultHandler(application).ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for %s, got %d", target, rec.Code)
+			}
+		}
+	})
 
 	t.Run("result_not_found", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/judex/result/missing", nil)

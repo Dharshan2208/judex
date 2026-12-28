@@ -2,6 +2,8 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"github.com/Dharshan2208/judex/internal/models"
 )
 
+const maxRequestBodyBytes = 64 << 10
+
 func SubmitHandler(application *app.App) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -22,14 +26,46 @@ func SubmitHandler(application *app.App) http.HandlerFunc {
 			return
 		}
 
-		var req models.RunRequest
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 
-		err := json.NewDecoder(r.Body).Decode(&req)
-		if err != nil {
+		var req models.RunRequest
+		dec := json.NewDecoder(r.Body)
+		if err := dec.Decode(&req); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				logutil.Warn(ctx, "submit: request body too large",
+					"error", err,
+				)
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			logutil.Error(ctx, "submit: invalid request body",
 				"error", err,
 			)
 			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			logutil.Error(ctx, "submit: trailing data in request body",
+				"error", err,
+			)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+
+		req.Language = strings.TrimSpace(req.Language)
+		if !models.IsSupportedLanguage(req.Language) {
+			logutil.Warn(ctx, "submit: unsupported language",
+				"language", req.Language,
+			)
+			http.Error(w, "unsupported language", http.StatusBadRequest)
+			return
+		}
+
+		if strings.TrimSpace(req.Code) == "" {
+			logutil.Warn(ctx, "submit: empty code")
+			http.Error(w, "code must not be empty", http.StatusBadRequest)
 			return
 		}
 
@@ -81,6 +117,10 @@ func ResultHandler(application *app.App) http.HandlerFunc {
 		}
 
 		id := strings.TrimPrefix(r.URL.Path, "/judex/result/")
+		if id == "" || strings.Contains(id, "/") {
+			http.Error(w, "invalid job id", http.StatusBadRequest)
+			return
+		}
 
 		job, exists := application.Store.Get(ctx, id)
 		if !exists {

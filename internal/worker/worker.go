@@ -75,6 +75,16 @@ func (w *Worker) Process(job *models.Job) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	filename, execLang := w.getExecutor(job.Language)
+	if execLang == nil {
+		logutil.Warn(ctx, "worker: unsupported language",
+			"language", job.Language,
+			"job_id", job.ID,
+		)
+		w.failJob(ctx, job, "unsupported language")
+		return
+	}
+
 	// Step 1: acquire a warm container.
 	logutil.Debug(ctx, "worker: acquiring warm container",
 		"worker_id", w.ID,
@@ -117,16 +127,6 @@ func (w *Worker) Process(job *models.Job) {
 	sb := &sandbox.Sandbox{
 		Container: warmContainer,
 		Manager:   w.PoolManager,
-	}
-
-	filename, execLang := w.getExecutor(job.Language)
-	if execLang == nil {
-		logutil.Warn(ctx, "worker: unsupported language",
-			"language", job.Language,
-			"job_id", job.ID,
-		)
-		w.failJob(ctx, job, "unsupported language")
-		return
 	}
 
 	// Upload code to the container.

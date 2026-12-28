@@ -56,6 +56,39 @@ func TestWorkerProcessUnsupportedLanguage(t *testing.T) {
 	s := store.NewRedisStore(client)
 	stats := &queue.Stats{}
 	pm := &sandbox.PoolManager{}
+	acquireCalled := false
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyMethod((*sandbox.PoolManager)(nil), "Acquire", func(*sandbox.PoolManager, context.Context, string) (*sandbox.WarmContainer, error) {
+		acquireCalled = true
+		return nil, context.DeadlineExceeded
+	})
+
+	w := NewWorker(1, q, s, stats, pm)
+	job := tests.NewJob("job-unsupported", "rust", "pending")
+	s.Add(context.Background(), job)
+
+	w.Process(job)
+
+	if acquireCalled {
+		t.Fatalf("expected Acquire not to be called for unsupported language")
+	}
+	got, _ := s.Get(context.Background(), job.ID)
+	if got.Status != "unsupported language" {
+		t.Fatalf("expected unsupported language, got %s", got.Status)
+	}
+	_, _, failed := stats.Snapshot()
+	if failed != 1 {
+		t.Fatalf("expected failed=1, got %d", failed)
+	}
+}
+
+func TestWorkerProcessAcquireError(t *testing.T) {
+	_, client := tests.NewMiniRedisClient(t)
+	q := queue.NewQueue(client, 10)
+	s := store.NewRedisStore(client)
+	stats := &queue.Stats{}
+	pm := &sandbox.PoolManager{}
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 	patches.ApplyMethod((*sandbox.PoolManager)(nil), "Acquire", func(*sandbox.PoolManager, context.Context, string) (*sandbox.WarmContainer, error) {
@@ -63,7 +96,7 @@ func TestWorkerProcessUnsupportedLanguage(t *testing.T) {
 	})
 
 	w := NewWorker(1, q, s, stats, pm)
-	job := tests.NewJob("job-unsupported", "rust", "pending")
+	job := tests.NewJob("job-acquire-err", "python", "pending")
 	s.Add(context.Background(), job)
 
 	w.Process(job)

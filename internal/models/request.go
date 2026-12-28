@@ -1,5 +1,18 @@
 package models
 
+var SupportedLanguages = map[string]struct{}{
+	"python": {},
+	"c":      {},
+	"cpp":    {},
+	"go":     {},
+	"java":   {},
+}
+
+func IsSupportedLanguage(lang string) bool {
+	_, ok := SupportedLanguages[lang]
+	return ok
+}
+
 type RunRequest struct {
 	Language string `json:"language"`
 	Code     string `json:"code"`
