@@ -1,0 +1,14 @@
+.git
+.gitignore
+.github
+.env
+.env.*
+!.env.example
+bin/
+temp/
+loki-data/
+grafana-data/
+*.md
+!LICENSE
+coverage.out
+*.out

@@ -4,12 +4,21 @@ GO_FLAGS := -ldflags="-s -w"
 
 IMAGES := python cpp c java go
 
-.PHONY: help build build-api build-worker images run-api run-worker dev redis \
-        compose-up compose-down test lint vet fmt clean
+.PHONY: help build build-api build-worker images run-api run-worker up down test lint vet fmt clean
 
 help: ## List all available targets with descriptions
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | sort | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
+
+# Build
+
+build: build-api build-worker ## Build API and worker binaries
+
+build-api: ## Build API binary
+	$(GO) build $(GO_FLAGS) -o $(BIN_DIR)/api ./cmd/api
+
+build-worker: ## Build worker binary
+	$(GO) build $(GO_FLAGS) -o $(BIN_DIR)/worker ./cmd/worker
 
 # Docker Sandbox Images
 
@@ -28,9 +37,8 @@ run-worker: ## Start the worker (development)
 
 # Docker Compose
 up: ## Start all services via Docker Compose
-	mkdir -p /app/temp
 	docker compose up --build
-	@echo "Services started. Run 'make compose-down' to stop."
+	@echo "Services started. Run 'make down' to stop."
 
 down: ## Stop all Docker Compose services
 	docker compose down
@@ -42,6 +50,9 @@ test: ## Run all tests with race detection
 
 vet: ## Run go vet
 	$(GO) vet ./...
+
+fmt: ## Format Go source files
+	gofmt -s -w .
 
 lint: ## Run golangci-lint (requires golangci-lint to be installed)
 	golangci-lint run ./...

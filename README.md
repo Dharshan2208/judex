@@ -178,8 +178,8 @@ Current sandbox settings:
 Clone the repository and install Go dependencies:
 
 ```bash
-git clone https://github.com/Dharshan2208/judex.git
-cd judex
+git clone https://github.com/Dharshan2208/code-compiler.git
+cd code-compiler
 go mod download
 ```
 
@@ -221,16 +221,22 @@ curl -sS http://localhost:8080/judex/result/<job_id>
 
 ## Configuration
 
-Judex reads environment variables directly and also attempts to load a local `.env` file.
+Judex reads environment variables directly and also attempts to load a local `.env` file. Copy `.env.example` to `.env` to configure local overrides:
+
+```bash
+cp .env.example .env
+```
 
 | Variable | Default | Used by | Description |
 | --- | --- | --- | --- |
 | `REDIS_ADDR` | `localhost:6379` | API, worker | Redis address. Compose sets this to `redis:6379`. |
+| `TRUSTED_PROXIES` | empty (trust none) | API | Comma-separated proxy IPs or CIDRs allowed to set `X-Forwarded-For` / `X-Real-IP`. |
 
 Example `.env`:
 
 ```env
 REDIS_ADDR=localhost:6379
+TRUSTED_PROXIES=
 ```
 
 The following values are currently hard-coded in the application:
@@ -284,8 +290,9 @@ Possible errors:
 
 | Status | Reason |
 | --- | --- |
-| `400` | Invalid JSON body |
+| `400` | Invalid JSON body, empty code, or unsupported language |
 | `405` | Method is not `POST` |
+| `413` | Request body exceeds 64 KiB |
 | `429` | Rate limit exceeded or queue full |
 
 ### `GET /judex/result/{job_id}`
@@ -333,6 +340,7 @@ Possible HTTP errors:
 
 | Status | Reason |
 | --- | --- |
+| `400` | Invalid job ID |
 | `404` | Job ID was not found or has expired/been cleaned up |
 | `405` | Method is not `GET` |
 

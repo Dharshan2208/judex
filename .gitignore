@@ -1,3 +1,15 @@
-temp
+temp/
 loki-data/
 grafana-data/
+
+.env
+.env.*
+!.env.example
+
+bin/
+*.out
+coverage.out
+
+.DS_Store
+.idea/
+.vscode/
