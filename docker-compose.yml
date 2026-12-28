@@ -3,45 +3,58 @@ name: judex
 services:
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
   api:
-    build: .
-    command: /bin/api
+    build:
+      context: .
+      target: api
+    restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       REDIS_ADDR: redis:6379
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
 
   worker:
-    build: .
-    command: /bin/worker
+    build:
+      context: .
+      target: worker
+    restart: unless-stopped
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     environment:
       REDIS_ADDR: redis:6379
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - /app/temp:/app/temp
 
   loki:
     image: grafana/loki:3.4.2
+    restart: unless-stopped
     ports:
-      - "3100:3100"
+      - "127.0.0.1:3100:3100"
     volumes:
-      - ./loki-config.yaml:/etc/loki/config.yaml
+      - ./loki-config.yaml:/etc/loki/config.yaml:ro
       - loki-data:/loki
     command: -config.file=/etc/loki/config.yaml
 
   promtail:
     image: grafana/promtail:3.4.2
+    restart: unless-stopped
     volumes:
-      - ./promtail-config.yaml:/etc/promtail/config.yaml
+      - ./promtail-config.yaml:/etc/promtail/config.yaml:ro
       - /var/run/docker.sock:/var/run/docker.sock
     command: -config.file=/etc/promtail/config.yaml
     depends_on:
@@ -49,8 +62,9 @@ services:
 
   grafana:
     image: grafana/grafana:11.5.2
+    restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       GF_INSTALL_PLUGINS: ""
     volumes:
@@ -60,14 +74,12 @@ services:
 
   prometheus:
     image: prom/prometheus:v3.2.1
+    restart: unless-stopped
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
 
 volumes:
   loki-data:
   grafana-data:
-
-# Here we are using the volumes bcoz the sandbox logic needs the access the host docker engine
-# ./temp is mounted to woker so now docker can also see the same files from the host side

@@ -144,14 +144,15 @@ Current sandbox settings:
 │   ├── java/
 │   └── python/
 ├── internal/
-│   ├── app/                  # application wiring
 │   ├── cleanup/              # completed job cleanup
+│   ├── config/               # centralized env configuration
 │   ├── executor/             # language-specific compile/run logic
 │   ├── handler/              # HTTP handlers
 │   ├── limiter/              # Redis Lua token bucket
 │   ├── middleware/           # CORS, logging, metrics, request IDs
 │   ├── metrics/              # Prometheus collectors
-│   ├── queue/                # Redis queue and recovery logic
+│   ├── queue/                # Redis queue, stats, and recovery logic
+│   ├── redisclient/          # Redis client initialization
 │   ├── sandbox/              # Docker warm container pool
 │   ├── store/                # Redis job storage
 │   └── worker/               # worker pool and job processor
@@ -229,28 +230,29 @@ cp .env.example .env
 
 | Variable | Default | Used by | Description |
 | --- | --- | --- | --- |
+| `LOG_LEVEL` | `info` | API, worker | Minimum log level (`debug`, `info`, `warn`, `error`). |
 | `REDIS_ADDR` | `localhost:6379` | API, worker | Redis address. Compose sets this to `redis:6379`. |
+| `REDIS_PASSWORD` | empty | API, worker | Optional Redis password. |
+| `REDIS_DB` | `0` | API, worker | Redis database index. |
+| `API_ADDR` | `:8080` | API | HTTP listen address. |
+| `CORS_ALLOWED_ORIGINS` | `*` | API | `Access-Control-Allow-Origin` header value. |
 | `TRUSTED_PROXIES` | empty (trust none) | API | Comma-separated proxy IPs or CIDRs allowed to set `X-Forwarded-For` / `X-Real-IP`. |
+| `RATE_LIMIT_CAPACITY` | `10` | API | Token bucket burst capacity. |
+| `RATE_LIMIT_REFILL_RATE` | `1` | API | Tokens added per second. |
+| `RATE_LIMIT_TTL` | `1800s` | API | Redis key expiration duration for limiter buckets. |
+| `WORKER_METRICS_ADDR` | `:8081` | worker | Worker Prometheus metrics listen address. |
+| `WORKER_COUNT` | `4` | worker | Worker goroutines and warm containers per language. |
+| `QUEUE_CAPACITY` | `1000` | API, worker | Maximum combined pending + processing queue depth. |
+| `JOB_TTL` | `24h` | API, worker | Redis job record TTL. |
+| `JOB_TIMEOUT` | `30s` | worker | Maximum per-job execution duration. |
+| `CLEANUP_AGE` | `15m` | worker | Minimum completed job age before periodic cleanup deletes it. |
+| `RECOVERY_AGE` | `5m` | worker | Minimum running age before stuck-job recovery requeues a job. |
+| `SANDBOX_MEMORY_MB` | `256` | worker | Container memory limit in MiB. |
+| `SANDBOX_CPUS` | `1.0` | worker | Container CPU quota. |
+| `SANDBOX_PIDS_LIMIT` | `64` | worker | Container PID limit. |
+| `SHUTDOWN_TIMEOUT` | `15s` | API, worker | Graceful shutdown timeout on `SIGINT`/`SIGTERM`. |
 
-Example `.env`:
-
-```env
-REDIS_ADDR=localhost:6379
-TRUSTED_PROXIES=
-```
-
-The following values are currently hard-coded in the application:
-
-| Setting | Value | Location |
-| --- | --- | --- |
-| API port | `8080` | `cmd/api/main.go` |
-| Worker metrics port | `8081` | `cmd/worker/main.go` |
-| Worker count | `4` | `internal/app/app.go` |
-| Queue capacity | `1000` | `internal/app/app.go` |
-| Rate limit | burst `10`, refill `1/sec` | `cmd/api/main.go` |
-| Redis job TTL | `24h` | `internal/store/redis_store.go` |
-| Completed job cleanup age | `15m` | `cmd/worker/main.go` |
-| Stuck job recovery age | `5m` | `cmd/worker/main.go` |
+See [.env.example](.env.example) for a full template.
 
 ## API Reference
 
@@ -398,7 +400,7 @@ Compose starts:
 | `loki` | `3100` | Log storage |
 | `promtail` | `9080` internal | Docker log discovery and shipping |
 
-The worker mounts `/var/run/docker.sock` so it can create sibling sandbox containers on the host Docker engine. It also mounts `/app/temp:/app/temp`, although current code uploads source directly into warm containers through the Docker API.
+The worker mounts `/var/run/docker.sock` so it can create sibling sandbox containers on the host Docker engine and upload source directly into warm containers through the Docker API.
 
 Before running only the worker outside Compose, build sandbox images locally:
 
@@ -466,7 +468,7 @@ REDIS_ADDR=localhost:6379 ./bin/worker
 
 1. Add a sandbox image under `docker/<language>/Dockerfile`.
 2. Add the image name to `IMAGES` in `Makefile`.
-3. Register the language-to-image mapping in `internal/app/app.go`.
+3. Register the language in `internal/models/request.go` (`SupportedLanguages`) and `internal/config/config.go` (`DefaultLanguageImages`).
 4. Implement an executor in `internal/executor/`.
 5. Add the language case in `Worker.getExecutor`.
 6. Add tests for executor behavior and handler/worker integration.
