@@ -3,11 +3,21 @@ package sandbox
 import (
 	"context"
 	"fmt"
+	"io"
 	"sync"
+	"time"
 
 	"github.com/Dharshan2208/judex/internal/logutil"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
+)
+
+const (
+	sanitizeTimeout           = 5 * time.Second
+	replaceCleanupTimeout     = 5 * time.Second
+	replaceCreateTimeout      = 10 * time.Second
+	defaultReplaceBaseDelay   = 200 * time.Millisecond
+	defaultMaxReplaceAttempts = 3
 )
 
 type WarmContainer struct {
@@ -17,10 +27,12 @@ type WarmContainer struct {
 }
 
 type PoolManager struct {
-	cli      *client.Client
-	pools    map[string]chan *WarmContainer
-	mu       sync.RWMutex
-	capacity int
+	cli                *client.Client
+	pools              map[string]chan *WarmContainer
+	mu                 sync.RWMutex
+	capacity           int
+	retryBaseDelay     time.Duration
+	maxReplaceAttempts int
 }
 
 func NewPoolManager(capacity int, languages map[string]string) (*PoolManager, error) {
@@ -50,6 +62,8 @@ func NewPoolManager(capacity int, languages map[string]string) (*PoolManager, er
 		for range capacity {
 			c, err := pm.createWarmContainer(ctx, lang, image)
 			if err != nil {
+				pm.cleanupPools(ctx)
+				_ = cli.Close()
 				return nil, fmt.Errorf("failed to create warm container for %s: %w", lang, err)
 			}
 			logutil.Debug(ctx, "warm container created",
@@ -107,6 +121,14 @@ func (pm *PoolManager) createWarmContainer(ctx context.Context, lang, image stri
 			"image", image,
 			"error", err,
 		)
+		rmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), replaceCleanupTimeout)
+		defer cancel()
+		if rmErr := pm.cli.ContainerRemove(rmCtx, resp.ID, container.RemoveOptions{Force: true}); rmErr != nil {
+			logutil.Error(ctx, "failed to remove unstarted container",
+				"container_id", resp.ID,
+				"error", rmErr,
+			)
+		}
 		return nil, err
 	}
 
@@ -158,6 +180,17 @@ func (pm *PoolManager) Release(ctx context.Context, container *WarmContainer) {
 		"language", container.Language,
 	)
 
+	pm.mu.RLock()
+	pool, ok := pm.pools[container.Language]
+	pm.mu.RUnlock()
+	if !ok {
+		logutil.Warn(ctx, "unknown container pool on release",
+			"container_id", container.ID,
+			"language", container.Language,
+		)
+		return
+	}
+
 	if err := pm.Sanitize(ctx, container); err != nil {
 		logutil.Warn(ctx, "sanitization failed, replacing container",
 			"container_id", container.ID,
@@ -172,11 +205,19 @@ func (pm *PoolManager) Release(ctx context.Context, container *WarmContainer) {
 		"container_id", container.ID,
 		"language", container.Language,
 	)
-	pm.pools[container.Language] <- container
-	logutil.Debug(ctx, "container returned to pool",
-		"container_id", container.ID,
-		"language", container.Language,
-	)
+	select {
+	case pool <- container:
+		logutil.Debug(ctx, "container returned to pool",
+			"container_id", container.ID,
+			"language", container.Language,
+		)
+	case <-ctx.Done():
+		logutil.Warn(ctx, "release cancelled while returning container",
+			"container_id", container.ID,
+			"language", container.Language,
+			"error", ctx.Err(),
+		)
+	}
 }
 
 func (pm *PoolManager) Sanitize(ctx context.Context, c *WarmContainer) error {
@@ -185,14 +226,19 @@ func (pm *PoolManager) Sanitize(ctx context.Context, c *WarmContainer) error {
 		"language", c.Language,
 	)
 
+	sanitizeCtx, cancel := context.WithTimeout(ctx, sanitizeTimeout)
+	defer cancel()
+
 	execConfig := container.ExecOptions{
-		User: "root",
-		Cmd:  []string{"sh", "-c", "pkill -u 1000 || true; rm -rf /workspace/* /tmp/*"},
+		User:         "root",
+		Cmd:          []string{"sh", "-c", "pkill -u 1000 || true; find /workspace /tmp -mindepth 1 -delete"},
+		AttachStdout: true,
+		AttachStderr: true,
 	}
 
-	exec, err := pm.cli.ContainerExecCreate(ctx, c.ID, execConfig)
+	exec, err := pm.cli.ContainerExecCreate(sanitizeCtx, c.ID, execConfig)
 	if err != nil {
-		logutil.Error(ctx, "failed to create sanitization exec",
+		logutil.Error(sanitizeCtx, "failed to create sanitization exec",
 			"container_id", c.ID,
 			"language", c.Language,
 			"error", err,
@@ -200,15 +246,68 @@ func (pm *PoolManager) Sanitize(ctx context.Context, c *WarmContainer) error {
 		return err
 	}
 
-	err = pm.cli.ContainerExecStart(ctx, exec.ID, container.ExecStartOptions{})
+	attachResp, err := pm.cli.ContainerExecAttach(sanitizeCtx, exec.ID, container.ExecAttachOptions{})
 	if err != nil {
-		logutil.Error(ctx, "failed to start sanitization exec",
+		logutil.Error(sanitizeCtx, "failed to attach to sanitization exec",
 			"container_id", c.ID,
 			"language", c.Language,
 			"error", err,
 		)
+		return err
 	}
-	return err
+
+	var closeOnce sync.Once
+	closeAttach := func() { closeOnce.Do(attachResp.Close) }
+	defer closeAttach()
+
+	copyDone := make(chan error, 1)
+	go func() {
+		_, copyErr := io.Copy(io.Discard, attachResp.Reader)
+		copyDone <- copyErr
+	}()
+
+	select {
+	case <-sanitizeCtx.Done():
+		closeAttach()
+		<-copyDone
+		logutil.Error(sanitizeCtx, "sanitization timed out or cancelled",
+			"container_id", c.ID,
+			"language", c.Language,
+			"error", sanitizeCtx.Err(),
+		)
+		return sanitizeCtx.Err()
+	case copyErr := <-copyDone:
+		if copyErr != nil {
+			logutil.Error(sanitizeCtx, "failed to read sanitization output",
+				"container_id", c.ID,
+				"language", c.Language,
+				"error", copyErr,
+			)
+			return copyErr
+		}
+	}
+
+	inspectResp, err := pm.cli.ContainerExecInspect(sanitizeCtx, exec.ID)
+	if err != nil {
+		logutil.Error(sanitizeCtx, "failed to inspect sanitization exec",
+			"container_id", c.ID,
+			"language", c.Language,
+			"error", err,
+		)
+		return err
+	}
+
+	if inspectResp.ExitCode != 0 {
+		err := fmt.Errorf("sanitization exited with code %d", inspectResp.ExitCode)
+		logutil.Error(sanitizeCtx, "sanitization command failed",
+			"container_id", c.ID,
+			"language", c.Language,
+			"exit_code", inspectResp.ExitCode,
+		)
+		return err
+	}
+
+	return nil
 }
 
 func (pm *PoolManager) replaceContainer(ctx context.Context, c *WarmContainer) {
@@ -217,33 +316,128 @@ func (pm *PoolManager) replaceContainer(ctx context.Context, c *WarmContainer) {
 		"language", c.Language,
 	)
 
-	logutil.Debug(ctx, "killing old container",
-		"container_id", c.ID,
-	)
-	pm.cli.ContainerKill(ctx, c.ID, "SIGKILL")
+	pm.removeContainer(ctx, c.ID)
 
-	logutil.Debug(ctx, "removing old container",
-		"container_id", c.ID,
-	)
-	pm.cli.ContainerRemove(ctx, c.ID, container.RemoveOptions{Force: true})
-	logutil.Info(ctx, "old container removed",
-		"container_id", c.ID,
-	)
+	pm.mu.RLock()
+	pool, ok := pm.pools[c.Language]
+	pm.mu.RUnlock()
+	if !ok {
+		return
+	}
 
-	newC, err := pm.createWarmContainer(ctx, c.Language, c.Image)
-	if err != nil {
+	baseDelay := pm.retryBaseDelay
+	if baseDelay <= 0 {
+		baseDelay = defaultReplaceBaseDelay
+	}
+	maxAttempts := pm.maxReplaceAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultMaxReplaceAttempts
+	}
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := baseDelay << (attempt - 1)
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			}
+		}
+
+		newC, err := pm.createWarmContainerWithTimeout(ctx, c.Language, c.Image)
+		if err == nil {
+			pm.pushOrDiscard(ctx, pool, newC)
+			return
+		}
 		logutil.Error(ctx, "failed to replace container",
 			"language", c.Language,
+			"attempt", attempt+1,
+			"error", err,
+		)
+	}
+
+	go pm.replenishLoop(ctx, pool, c.Language, c.Image, baseDelay*25)
+}
+
+func (pm *PoolManager) replenishLoop(ctx context.Context, pool chan *WarmContainer, lang, image string, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			newC, err := pm.createWarmContainerWithTimeout(ctx, lang, image)
+			if err != nil {
+				logutil.Error(ctx, "background container replacement failed",
+					"language", lang,
+					"error", err,
+				)
+				continue
+			}
+			pm.pushOrDiscard(ctx, pool, newC)
+			return
+		}
+	}
+}
+
+func (pm *PoolManager) createWarmContainerWithTimeout(ctx context.Context, lang, image string) (*WarmContainer, error) {
+	attemptCtx, cancel := context.WithTimeout(ctx, replaceCreateTimeout)
+	defer cancel()
+	return pm.createWarmContainer(attemptCtx, lang, image)
+}
+
+func (pm *PoolManager) pushOrDiscard(ctx context.Context, pool chan *WarmContainer, c *WarmContainer) {
+	select {
+	case pool <- c:
+		logutil.Info(ctx, "new container added to pool",
+			"container_id", c.ID,
+			"language", c.Language,
+		)
+	case <-ctx.Done():
+		pm.removeContainer(context.WithoutCancel(ctx), c.ID)
+	}
+}
+
+func (pm *PoolManager) removeContainer(ctx context.Context, id string) {
+	rmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), replaceCleanupTimeout)
+	defer cancel()
+
+	logutil.Debug(ctx, "killing old container",
+		"container_id", id,
+	)
+	if err := pm.cli.ContainerKill(rmCtx, id, "SIGKILL"); err != nil {
+		logutil.Debug(ctx, "kill container failed",
+			"container_id", id,
+			"error", err,
+		)
+	}
+
+	logutil.Debug(ctx, "removing old container",
+		"container_id", id,
+	)
+	if err := pm.cli.ContainerRemove(rmCtx, id, container.RemoveOptions{Force: true}); err != nil {
+		logutil.Warn(ctx, "remove container failed",
+			"container_id", id,
 			"error", err,
 		)
 		return
 	}
-
-	pm.pools[c.Language] <- newC
-	logutil.Info(ctx, "new container added to pool",
-		"container_id", newC.ID,
-		"language", newC.Language,
+	logutil.Info(ctx, "old container removed",
+		"container_id", id,
 	)
+}
+
+func (pm *PoolManager) cleanupPools(ctx context.Context) {
+	for _, pool := range pm.pools {
+		close(pool)
+		for c := range pool {
+			pm.removeContainer(ctx, c.ID)
+		}
+	}
 }
 
 func ptrInt64(i int64) *int64 { return &i }
