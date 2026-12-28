@@ -91,6 +91,20 @@ func TestCORSMiddleware(t *testing.T) {
 		}
 	})
 
+	t.Run("custom_origins", func(t *testing.T) {
+		h := CORSWithOrigins("https://judex.example")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/health", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Header().Get("Access-Control-Allow-Origin") != "https://judex.example" {
+			t.Fatalf("expected custom origin header, got %q", rec.Header().Get("Access-Control-Allow-Origin"))
+		}
+	})
+
 	t.Run("passes_through_post", func(t *testing.T) {
 		called := false
 		h := CORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

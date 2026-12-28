@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/Dharshan2208/judex/internal/logutil"
@@ -9,6 +10,7 @@ import (
 
 type Pool struct {
 	Workers []*Worker
+	wg      sync.WaitGroup
 }
 
 func NewPool(count int, q JobQueue, s JobStore, stats JobStats, pm ContainerPool, jobTimeout ...time.Duration) *Pool {
@@ -27,11 +29,19 @@ func NewPool(count int, q JobQueue, s JobStore, stats JobStats, pm ContainerPool
 	return pool
 }
 
-func (p *Pool) Start() {
-	for _, worker := range p.Workers {
-		logutil.Info(context.Background(), "starting worker",
-			"id", worker.ID,
+func (p *Pool) Start(ctx context.Context) {
+	for _, w := range p.Workers {
+		logutil.Info(ctx, "starting worker",
+			"id", w.ID,
 		)
-		go worker.Start()
+		p.wg.Add(1)
+		go func(worker *Worker) {
+			defer p.wg.Done()
+			worker.Start(ctx)
+		}(w)
 	}
+}
+
+func (p *Pool) Wait() {
+	p.wg.Wait()
 }

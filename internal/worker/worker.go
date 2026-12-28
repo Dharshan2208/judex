@@ -11,6 +11,8 @@ import (
 	"github.com/Dharshan2208/judex/internal/sandbox"
 )
 
+const persistTimeout = 5 * time.Second
+
 type JobQueue interface {
 	Claim(ctx context.Context) *queue.ClaimedJob
 	Ack(ctx context.Context, raw string) error
@@ -65,15 +67,27 @@ func NewWorker(id int, q JobQueue, s JobStore, stats JobStats, pm ContainerPool,
 	}
 }
 
-func (w *Worker) Start() {
-	ctx := context.Background()
+func (w *Worker) Start(ctx context.Context) {
 	logutil.Info(ctx, "worker started",
 		"worker_id", w.ID,
 	)
 
 	for {
+		if ctx.Err() != nil {
+			logutil.Info(ctx, "worker stopping",
+				"worker_id", w.ID,
+			)
+			return
+		}
+
 		claimed := w.Queue.Claim(ctx)
 		if claimed == nil {
+			if ctx.Err() != nil {
+				logutil.Info(ctx, "worker stopping",
+					"worker_id", w.ID,
+				)
+				return
+			}
 			logutil.Debug(ctx, "worker: no job claimed, retrying",
 				"worker_id", w.ID,
 			)
@@ -85,26 +99,29 @@ func (w *Worker) Start() {
 			"language", claimed.Job.Language,
 		)
 
-		w.Process(claimed.Job)
-		if err := w.Queue.Ack(ctx, claimed.Raw); err != nil {
-			logutil.Error(ctx, "worker: failed to acknowledge job",
+		w.Process(ctx, claimed.Job)
+
+		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+		if err := w.Queue.Ack(ackCtx, claimed.Raw); err != nil {
+			logutil.Error(ackCtx, "worker: failed to acknowledge job",
 				"worker_id", w.ID,
 				"job_id", claimed.Job.ID,
 				"error", err,
 			)
 		} else {
-			logutil.Debug(ctx, "worker: job acknowledged",
+			logutil.Debug(ackCtx, "worker: job acknowledged",
 				"worker_id", w.ID,
 				"job_id", claimed.Job.ID,
 			)
 		}
+		cancel()
 	}
 }
 
-func (w *Worker) Process(job *models.Job) {
+func (w *Worker) Process(parentCtx context.Context, job *models.Job) {
 	processingStartTime := time.Now()
 
-	logutil.Info(context.Background(), "worker: job processing started",
+	logutil.Info(parentCtx, "worker: job processing started",
 		"worker_id", w.ID,
 		"job_id", job.ID,
 		"language", job.Language,
@@ -112,19 +129,13 @@ func (w *Worker) Process(job *models.Job) {
 
 	job.Status = "running"
 	job.ClaimedAt = time.Now()
-	if err := w.Store.Update(context.Background(), job); err != nil {
-		logutil.Error(context.Background(), "worker: failed to persist running status",
-			"worker_id", w.ID,
-			"job_id", job.ID,
-			"error", err,
-		)
-	}
+	w.persistUpdate(parentCtx, job, "running")
 
 	timeout := w.JobTimeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	filename, execLang := w.getExecutor(job.Language)
@@ -137,7 +148,6 @@ func (w *Worker) Process(job *models.Job) {
 		return
 	}
 
-	// Step 1: acquire a warm container.
 	logutil.Debug(ctx, "worker: acquiring warm container",
 		"worker_id", w.ID,
 		"job_id", job.ID,
@@ -160,22 +170,22 @@ func (w *Worker) Process(job *models.Job) {
 		"language", job.Language,
 	)
 
-	// Ensure the container is cleaned up and returned to the pool.
 	defer func() {
-		logutil.Debug(ctx, "worker: releasing container",
+		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(parentCtx), persistTimeout*2)
+		defer releaseCancel()
+		logutil.Debug(releaseCtx, "worker: releasing container",
 			"worker_id", w.ID,
 			"job_id", job.ID,
 			"container_id", warmContainer.ID,
 		)
-		w.PoolManager.Release(context.Background(), warmContainer)
-		logutil.Info(ctx, "worker: container released",
+		w.PoolManager.Release(releaseCtx, warmContainer)
+		logutil.Info(releaseCtx, "worker: container released",
 			"worker_id", w.ID,
 			"job_id", job.ID,
 			"container_id", warmContainer.ID,
 		)
 	}()
 
-	// Upload code to the container.
 	logutil.Debug(ctx, "worker: uploading code",
 		"worker_id", w.ID,
 		"job_id", job.ID,
@@ -207,10 +217,13 @@ func (w *Worker) Process(job *models.Job) {
 		ExecutionTime: result.ExecutionTime,
 	}
 
+	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(parentCtx), persistTimeout)
+	defer persistCancel()
+
 	if result.Status == "success" {
 		job.Status = "completed"
-		if err := w.Stats.IncCompleted(ctx); err != nil {
-			logutil.Error(ctx, "worker: failed to increment completed stat",
+		if err := w.Stats.IncCompleted(persistCtx); err != nil {
+			logutil.Error(persistCtx, "worker: failed to increment completed stat",
 				"worker_id", w.ID,
 				"job_id", job.ID,
 				"error", err,
@@ -218,8 +231,8 @@ func (w *Worker) Process(job *models.Job) {
 		}
 	} else {
 		job.Status = result.Status
-		if err := w.Stats.IncFailed(ctx); err != nil {
-			logutil.Error(ctx, "worker: failed to increment failed stat",
+		if err := w.Stats.IncFailed(persistCtx); err != nil {
+			logutil.Error(persistCtx, "worker: failed to increment failed stat",
 				"worker_id", w.ID,
 				"job_id", job.ID,
 				"error", err,
@@ -228,15 +241,15 @@ func (w *Worker) Process(job *models.Job) {
 	}
 
 	job.CompletedAt = time.Now()
-	if err := w.Store.Update(ctx, job); err != nil {
-		logutil.Error(ctx, "worker: failed to persist job result",
+	if err := w.Store.Update(persistCtx, job); err != nil {
+		logutil.Error(persistCtx, "worker: failed to persist job result",
 			"worker_id", w.ID,
 			"job_id", job.ID,
 			"error", err,
 		)
 	}
 
-	logutil.Info(ctx, "worker: job finished",
+	logutil.Info(persistCtx, "worker: job finished",
 		"worker_id", w.ID,
 		"job_id", job.ID,
 		"status", job.Status,
@@ -247,8 +260,24 @@ func (w *Worker) Process(job *models.Job) {
 	)
 }
 
+func (w *Worker) persistUpdate(parentCtx context.Context, job *models.Job, stage string) {
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), persistTimeout)
+	defer cancel()
+	if err := w.Store.Update(persistCtx, job); err != nil {
+		logutil.Error(persistCtx, "worker: failed to persist job status",
+			"worker_id", w.ID,
+			"job_id", job.ID,
+			"stage", stage,
+			"error", err,
+		)
+	}
+}
+
 func (w *Worker) failJob(ctx context.Context, job *models.Job, status string) {
-	logutil.Error(ctx, "worker: job failed",
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+	defer cancel()
+
+	logutil.Error(persistCtx, "worker: job failed",
 		"worker_id", w.ID,
 		"job_id", job.ID,
 		"language", job.Language,
@@ -256,15 +285,15 @@ func (w *Worker) failJob(ctx context.Context, job *models.Job, status string) {
 	)
 	job.Status = status
 	job.CompletedAt = time.Now()
-	if err := w.Store.Update(ctx, job); err != nil {
-		logutil.Error(ctx, "worker: failed to persist failure status",
+	if err := w.Store.Update(persistCtx, job); err != nil {
+		logutil.Error(persistCtx, "worker: failed to persist failure status",
 			"worker_id", w.ID,
 			"job_id", job.ID,
 			"error", err,
 		)
 	}
-	if err := w.Stats.IncFailed(ctx); err != nil {
-		logutil.Error(ctx, "worker: failed to increment failed stat",
+	if err := w.Stats.IncFailed(persistCtx); err != nil {
+		logutil.Error(persistCtx, "worker: failed to increment failed stat",
 			"worker_id", w.ID,
 			"job_id", job.ID,
 			"error", err,

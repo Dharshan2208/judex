@@ -202,4 +202,25 @@ func TestPoolManagerSanitizeAndReplace(t *testing.T) {
 			t.Fatalf("expected created container ctr-1 to be removed, got %v", removed)
 		}
 	})
+
+	t.Run("new_pool_manager_and_close_removes_all_containers", func(t *testing.T) {
+		fd := tests.NewFakeDocker(t)
+		pm, err := newPoolManagerWithClient(
+			context.Background(),
+			fd.NewClient(t),
+			2,
+			map[string]string{"python": "judex-python", "go": "judex-go"},
+		)
+		if err != nil {
+			t.Fatalf("newPoolManagerWithClient: %v", err)
+		}
+
+		if err := pm.Close(context.Background()); err != nil {
+			t.Fatalf("close pool manager: %v", err)
+		}
+		removed := fd.SnapshotRemoved()
+		if len(removed) != 4 {
+			t.Fatalf("expected all 4 warm containers removed on close, got %v", removed)
+		}
+	})
 }

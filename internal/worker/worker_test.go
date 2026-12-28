@@ -3,7 +3,9 @@ package worker
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Dharshan2208/judex/internal/queue"
 	"github.com/Dharshan2208/judex/internal/sandbox"
@@ -12,6 +14,7 @@ import (
 )
 
 type fakePool struct {
+	mu            sync.Mutex
 	acquireErr    error
 	uploadErr     error
 	results       []sandbox.Result
@@ -22,6 +25,8 @@ type fakePool struct {
 }
 
 func (f *fakePool) Acquire(_ context.Context, lang string) (*sandbox.WarmContainer, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.acquireCalled = true
 	if f.acquireErr != nil {
 		return nil, f.acquireErr
@@ -30,15 +35,21 @@ func (f *fakePool) Acquire(_ context.Context, lang string) (*sandbox.WarmContain
 }
 
 func (f *fakePool) Release(_ context.Context, _ *sandbox.WarmContainer) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.releaseCalled = true
 }
 
 func (f *fakePool) UploadCode(_ context.Context, _ *sandbox.WarmContainer, filename, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.uploadedFile = filename
 	return f.uploadErr
 }
 
 func (f *fakePool) Execute(_ context.Context, _ *sandbox.WarmContainer, command []string) sandbox.Result {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.commands = append(f.commands, command)
 	if len(f.results) == 0 {
 		return sandbox.Result{Status: "success"}
@@ -61,7 +72,7 @@ func TestWorkerProcessSuccess(t *testing.T) {
 	job := tests.NewJob("job-success", "python", "pending")
 	_ = s.Add(context.Background(), job)
 
-	w.Process(job)
+	w.Process(context.Background(), job)
 
 	got, err := s.Get(context.Background(), job.ID)
 	if err != nil {
@@ -93,7 +104,7 @@ func TestWorkerProcessUnsupportedLanguage(t *testing.T) {
 	job := tests.NewJob("job-unsupported", "rust", "pending")
 	_ = s.Add(context.Background(), job)
 
-	w.Process(job)
+	w.Process(context.Background(), job)
 
 	if pm.acquireCalled {
 		t.Fatalf("expected Acquire not to be called for unsupported language")
@@ -123,7 +134,7 @@ func TestWorkerProcessAcquireAndUploadErrors(t *testing.T) {
 		job := tests.NewJob("job-acquire-err", "python", "pending")
 		_ = s.Add(context.Background(), job)
 
-		w.Process(job)
+		w.Process(context.Background(), job)
 
 		got, _ := s.Get(context.Background(), job.ID)
 		if got.Status != "internal_error" {
@@ -142,7 +153,7 @@ func TestWorkerProcessAcquireAndUploadErrors(t *testing.T) {
 		job := tests.NewJob("job-upload-err", "go", "pending")
 		_ = s.Add(context.Background(), job)
 
-		w.Process(job)
+		w.Process(context.Background(), job)
 
 		if !pm.releaseCalled {
 			t.Fatalf("expected Release to be called on upload failure")
@@ -182,7 +193,7 @@ func TestWorkerProcessLanguageDispatch(t *testing.T) {
 			w := NewWorker(1, q, s, stats, pm)
 			job := tests.NewJob("job-"+tc.lang, tc.lang, "pending")
 			_ = s.Add(context.Background(), job)
-			w.Process(job)
+			w.Process(context.Background(), job)
 
 			if pm.uploadedFile != tc.wantFile {
 				t.Fatalf("expected uploaded file %s, got %s", tc.wantFile, pm.uploadedFile)
@@ -192,5 +203,53 @@ func TestWorkerProcessLanguageDispatch(t *testing.T) {
 				t.Fatalf("expected completed, got %s", got.Status)
 			}
 		})
+	}
+}
+
+func TestWorkerPoolStartAndGracefulDrain(t *testing.T) {
+	_, client := tests.NewMiniRedisClient(t)
+	q := queue.NewQueue(client, 10)
+	s := store.NewRedisStore(client)
+	stats := queue.NewStats(client)
+	pm := &fakePool{results: []sandbox.Result{{Stdout: "hi\n", Status: "success"}}}
+
+	job := tests.NewJob("job-pool-1", "python", "pending")
+	if err := s.Add(context.Background(), job); err != nil {
+		t.Fatalf("add job: %v", err)
+	}
+	if pushed, err := q.TryPush(context.Background(), job); err != nil || !pushed {
+		t.Fatalf("push job: pushed=%v err=%v", pushed, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pool := NewPool(2, q, s, stats, pm)
+	pool.Start(ctx)
+
+	deadline := time.After(2 * time.Second)
+	for {
+		got, err := s.Get(context.Background(), job.ID)
+		if err == nil && got.Status == "completed" {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for pool worker to complete job")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	cancel()
+	waitDone := make(chan struct{})
+	go func() {
+		pool.Wait()
+		close(waitDone)
+	}()
+
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("worker pool did not drain within 2s after context cancellation")
 	}
 }

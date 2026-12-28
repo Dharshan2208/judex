@@ -18,7 +18,16 @@ const (
 	replaceCreateTimeout      = 10 * time.Second
 	defaultReplaceBaseDelay   = 200 * time.Millisecond
 	defaultMaxReplaceAttempts = 3
+	defaultMemoryBytes        = 256 * 1024 * 1024
+	defaultNanoCPUs           = int64(1e9)
+	defaultPidsLimit          = int64(64)
 )
+
+type PoolConfig struct {
+	MemoryBytes int64
+	NanoCPUs    int64
+	PidsLimit   int64
+}
 
 type WarmContainer struct {
 	ID       string
@@ -31,25 +40,56 @@ type PoolManager struct {
 	pools              map[string]chan *WarmContainer
 	mu                 sync.RWMutex
 	capacity           int
+	resources          PoolConfig
 	retryBaseDelay     time.Duration
 	maxReplaceAttempts int
+	done               chan struct{}
+	closed             bool
+	closeOnce          sync.Once
+	wg                 sync.WaitGroup
 }
 
-func NewPoolManager(capacity int, languages map[string]string) (*PoolManager, error) {
-	ctx := context.Background()
-	logutil.Info(ctx, "initializing container pool manager",
-		"capacity", capacity,
-	)
-
+func NewPoolManager(ctx context.Context, capacity int, languages map[string]string, opts ...PoolConfig) (*PoolManager, error) {
 	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
 		return nil, err
 	}
+	pm, err := newPoolManagerWithClient(ctx, cli, capacity, languages, opts...)
+	if err != nil {
+		_ = cli.Close()
+		return nil, err
+	}
+	return pm, nil
+}
+
+func newPoolManagerWithClient(ctx context.Context, cli *client.Client, capacity int, languages map[string]string, opts ...PoolConfig) (*PoolManager, error) {
+	logutil.Info(ctx, "initializing container pool manager",
+		"capacity", capacity,
+	)
+
+	res := PoolConfig{
+		MemoryBytes: defaultMemoryBytes,
+		NanoCPUs:    defaultNanoCPUs,
+		PidsLimit:   defaultPidsLimit,
+	}
+	if len(opts) > 0 {
+		if opts[0].MemoryBytes > 0 {
+			res.MemoryBytes = opts[0].MemoryBytes
+		}
+		if opts[0].NanoCPUs > 0 {
+			res.NanoCPUs = opts[0].NanoCPUs
+		}
+		if opts[0].PidsLimit > 0 {
+			res.PidsLimit = opts[0].PidsLimit
+		}
+	}
 
 	pm := &PoolManager{
-		cli:      cli,
-		pools:    make(map[string]chan *WarmContainer),
-		capacity: capacity,
+		cli:       cli,
+		pools:     make(map[string]chan *WarmContainer),
+		capacity:  capacity,
+		resources: res,
+		done:      make(chan struct{}),
 	}
 
 	for lang, image := range languages {
@@ -63,7 +103,6 @@ func NewPoolManager(capacity int, languages map[string]string) (*PoolManager, er
 			c, err := pm.createWarmContainer(ctx, lang, image)
 			if err != nil {
 				pm.cleanupPools(ctx)
-				_ = cli.Close()
 				return nil, fmt.Errorf("failed to create warm container for %s: %w", lang, err)
 			}
 			logutil.Debug(ctx, "warm container created",
@@ -85,6 +124,19 @@ func (pm *PoolManager) createWarmContainer(ctx context.Context, lang, image stri
 		"image", image,
 	)
 
+	memBytes := pm.resources.MemoryBytes
+	if memBytes <= 0 {
+		memBytes = defaultMemoryBytes
+	}
+	nanoCPUs := pm.resources.NanoCPUs
+	if nanoCPUs <= 0 {
+		nanoCPUs = defaultNanoCPUs
+	}
+	pidsLimit := pm.resources.PidsLimit
+	if pidsLimit <= 0 {
+		pidsLimit = defaultPidsLimit
+	}
+
 	config := &container.Config{
 		Image:      image,
 		Cmd:        []string{"tail", "-f", "/dev/null"},
@@ -95,9 +147,9 @@ func (pm *PoolManager) createWarmContainer(ctx context.Context, lang, image stri
 
 	hostConfig := &container.HostConfig{
 		Resources: container.Resources{
-			Memory:    256 * 1024 * 1024,
-			NanoCPUs:  int64(1e9),
-			PidsLimit: ptrInt64(64),
+			Memory:    memBytes,
+			NanoCPUs:  nanoCPUs,
+			PidsLimit: ptrInt64(pidsLimit),
 		},
 		NetworkMode: "none",
 		CapDrop:     []string{"ALL"},
@@ -148,8 +200,12 @@ func (pm *PoolManager) Acquire(ctx context.Context, lang string) (*WarmContainer
 
 	pm.mu.RLock()
 	pool, ok := pm.pools[lang]
+	closed := pm.closed
 	pm.mu.RUnlock()
 
+	if closed {
+		return nil, fmt.Errorf("pool manager closed")
+	}
 	if !ok {
 		logutil.Warn(ctx, "unsupported language for container acquisition",
 			"language", lang,
@@ -158,12 +214,15 @@ func (pm *PoolManager) Acquire(ctx context.Context, lang string) (*WarmContainer
 	}
 
 	select {
-	case container := <-pool:
+	case c := <-pool:
 		logutil.Debug(ctx, "container acquired from pool",
-			"container_id", container.ID,
+			"container_id", c.ID,
 			"language", lang,
 		)
-		return container, nil
+		return c, nil
+
+	case <-pm.done:
+		return nil, fmt.Errorf("pool manager closed")
 
 	case <-ctx.Done():
 		logutil.Warn(ctx, "container acquisition cancelled or timed out",
@@ -174,50 +233,44 @@ func (pm *PoolManager) Acquire(ctx context.Context, lang string) (*WarmContainer
 	}
 }
 
-func (pm *PoolManager) Release(ctx context.Context, container *WarmContainer) {
+func (pm *PoolManager) Release(ctx context.Context, c *WarmContainer) {
 	logutil.Debug(ctx, "releasing container",
-		"container_id", container.ID,
-		"language", container.Language,
+		"container_id", c.ID,
+		"language", c.Language,
 	)
 
 	pm.mu.RLock()
-	pool, ok := pm.pools[container.Language]
+	pool, ok := pm.pools[c.Language]
+	closed := pm.closed
 	pm.mu.RUnlock()
+
+	if closed {
+		pm.removeContainer(ctx, c.ID)
+		return
+	}
 	if !ok {
 		logutil.Warn(ctx, "unknown container pool on release",
-			"container_id", container.ID,
-			"language", container.Language,
+			"container_id", c.ID,
+			"language", c.Language,
 		)
 		return
 	}
 
-	if err := pm.Sanitize(ctx, container); err != nil {
+	if err := pm.Sanitize(ctx, c); err != nil {
 		logutil.Warn(ctx, "sanitization failed, replacing container",
-			"container_id", container.ID,
-			"language", container.Language,
+			"container_id", c.ID,
+			"language", c.Language,
 			"error", err,
 		)
-		pm.replaceContainer(ctx, container)
+		pm.replaceContainer(ctx, c)
 		return
 	}
 
 	logutil.Debug(ctx, "container sanitized",
-		"container_id", container.ID,
-		"language", container.Language,
+		"container_id", c.ID,
+		"language", c.Language,
 	)
-	select {
-	case pool <- container:
-		logutil.Debug(ctx, "container returned to pool",
-			"container_id", container.ID,
-			"language", container.Language,
-		)
-	case <-ctx.Done():
-		logutil.Warn(ctx, "release cancelled while returning container",
-			"container_id", container.ID,
-			"language", container.Language,
-			"error", ctx.Err(),
-		)
-	}
+	pm.pushOrDiscard(ctx, pool, c)
 }
 
 func (pm *PoolManager) UploadCode(ctx context.Context, c *WarmContainer, filename, content string) error {
@@ -318,6 +371,51 @@ func (pm *PoolManager) Sanitize(ctx context.Context, c *WarmContainer) error {
 	return nil
 }
 
+func (pm *PoolManager) Close(ctx context.Context) error {
+	pm.closeOnce.Do(func() {
+		pm.mu.Lock()
+		pm.closed = true
+		if pm.done != nil {
+			close(pm.done)
+		}
+		pm.mu.Unlock()
+	})
+
+	pm.wg.Wait()
+
+	pm.mu.Lock()
+	for _, pool := range pm.pools {
+		pm.drainPool(ctx, pool)
+	}
+	pm.mu.Unlock()
+
+	if pm.cli != nil {
+		return pm.cli.Close()
+	}
+	return nil
+}
+
+func (pm *PoolManager) drainPool(ctx context.Context, pool chan *WarmContainer) {
+	for {
+		select {
+		case c, ok := <-pool:
+			if !ok {
+				return
+			}
+			pm.removeContainer(ctx, c.ID)
+		default:
+			return
+		}
+	}
+}
+
+func (pm *PoolManager) isClosed() bool {
+	pm.mu.RLock()
+	closed := pm.closed
+	pm.mu.RUnlock()
+	return closed
+}
+
 func (pm *PoolManager) replaceContainer(ctx context.Context, c *WarmContainer) {
 	logutil.Warn(ctx, "replacing container",
 		"old_container_id", c.ID,
@@ -328,8 +426,9 @@ func (pm *PoolManager) replaceContainer(ctx context.Context, c *WarmContainer) {
 
 	pm.mu.RLock()
 	pool, ok := pm.pools[c.Language]
+	closed := pm.closed
 	pm.mu.RUnlock()
-	if !ok {
+	if !ok || closed {
 		return
 	}
 
@@ -348,6 +447,9 @@ func (pm *PoolManager) replaceContainer(ctx context.Context, c *WarmContainer) {
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
+			case <-pm.done:
+				timer.Stop()
+				return
 			case <-ctx.Done():
 				timer.Stop()
 				return
@@ -366,7 +468,18 @@ func (pm *PoolManager) replaceContainer(ctx context.Context, c *WarmContainer) {
 		)
 	}
 
-	go pm.replenishLoop(ctx, pool, c.Language, c.Image, baseDelay*25)
+	pm.mu.RLock()
+	if pm.closed {
+		pm.mu.RUnlock()
+		return
+	}
+	pm.wg.Add(1)
+	pm.mu.RUnlock()
+
+	go func() {
+		defer pm.wg.Done()
+		pm.replenishLoop(ctx, pool, c.Language, c.Image, baseDelay*25)
+	}()
 }
 
 func (pm *PoolManager) replenishLoop(ctx context.Context, pool chan *WarmContainer, lang, image string, interval time.Duration) {
@@ -375,9 +488,14 @@ func (pm *PoolManager) replenishLoop(ctx context.Context, pool chan *WarmContain
 
 	for {
 		select {
+		case <-pm.done:
+			return
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if pm.isClosed() {
+				return
+			}
 			newC, err := pm.createWarmContainerWithTimeout(ctx, lang, image)
 			if err != nil {
 				logutil.Error(ctx, "background container replacement failed",
@@ -399,12 +517,18 @@ func (pm *PoolManager) createWarmContainerWithTimeout(ctx context.Context, lang,
 }
 
 func (pm *PoolManager) pushOrDiscard(ctx context.Context, pool chan *WarmContainer, c *WarmContainer) {
+	if pm.isClosed() {
+		pm.removeContainer(context.WithoutCancel(ctx), c.ID)
+		return
+	}
 	select {
 	case pool <- c:
 		logutil.Info(ctx, "new container added to pool",
 			"container_id", c.ID,
 			"language", c.Language,
 		)
+	case <-pm.done:
+		pm.removeContainer(context.WithoutCancel(ctx), c.ID)
 	case <-ctx.Done():
 		pm.removeContainer(context.WithoutCancel(ctx), c.ID)
 	}
@@ -441,10 +565,7 @@ func (pm *PoolManager) removeContainer(ctx context.Context, id string) {
 
 func (pm *PoolManager) cleanupPools(ctx context.Context) {
 	for _, pool := range pm.pools {
-		close(pool)
-		for c := range pool {
-			pm.removeContainer(ctx, c.ID)
-		}
+		pm.drainPool(ctx, pool)
 	}
 }
 
