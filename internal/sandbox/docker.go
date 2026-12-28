@@ -4,6 +4,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"sync"
 	"time"
 
 	"github.com/Dharshan2208/judex/internal/logutil"
@@ -44,7 +47,7 @@ func (s *Sandbox) Execute(ctx context.Context, command []string) Result {
 			"command", command,
 			"error", err,
 		)
-		return Result{Error: err}
+		return execErrorResult(ctx, "", "", err)
 	}
 	logutil.Debug(ctx, "exec create done",
 		"container_id", s.Container.ID,
@@ -58,30 +61,53 @@ func (s *Sandbox) Execute(ctx context.Context, command []string) Result {
 	)
 
 	t1 := time.Now()
-	attachResp, err := s.Manager.cli.ContainerExecAttach(ctx, execResp.ID, container.ExecStartOptions{})
+	attachResp, err := s.Manager.cli.ContainerExecAttach(ctx, execResp.ID, container.ExecAttachOptions{})
 	if err != nil {
 		logutil.Error(ctx, "failed to attach to exec",
 			"container_id", s.Container.ID,
 			"exec_id", execResp.ID,
 			"error", err,
 		)
-		return Result{Error: err}
+		return execErrorResult(ctx, "", "", err)
 	}
 	logutil.Debug(ctx, "exec attach done",
 		"container_id", s.Container.ID,
 		"duration", time.Since(t1),
 	)
-	defer attachResp.Close()
+
+	var closeOnce sync.Once
+	closeAttach := func() {
+		closeOnce.Do(attachResp.Close)
+	}
+	defer closeAttach()
 
 	var stdout, stderr bytes.Buffer
 	t2 := time.Now()
-	if _, err := stdcopy.StdCopy(&stdout, &stderr, attachResp.Reader); err != nil {
-		logutil.Error(ctx, "failed to copy exec output",
+	copyDone := make(chan error, 1)
+	go func() {
+		_, copyErr := stdcopy.StdCopy(&stdout, &stderr, attachResp.Reader)
+		copyDone <- copyErr
+	}()
+
+	select {
+	case <-ctx.Done():
+		closeAttach()
+		<-copyDone
+		logutil.Warn(ctx, "exec timed out or cancelled",
 			"container_id", s.Container.ID,
 			"exec_id", execResp.ID,
-			"error", err,
+			"error", ctx.Err(),
 		)
-		return Result{Error: err}
+		return execErrorResult(ctx, stdout.String(), stderr.String(), ctx.Err())
+	case copyErr := <-copyDone:
+		if copyErr != nil {
+			logutil.Error(ctx, "failed to copy exec output",
+				"container_id", s.Container.ID,
+				"exec_id", execResp.ID,
+				"error", copyErr,
+			)
+			return execErrorResult(ctx, stdout.String(), stderr.String(), copyErr)
+		}
 	}
 	logutil.Debug(ctx, "command execution done",
 		"container_id", s.Container.ID,
@@ -96,7 +122,7 @@ func (s *Sandbox) Execute(ctx context.Context, command []string) Result {
 			"exec_id", execResp.ID,
 			"error", err,
 		)
-		return Result{Error: err}
+		return execErrorResult(ctx, stdout.String(), stderr.String(), err)
 	}
 	logutil.Debug(ctx, "exec inspect done",
 		"container_id", s.Container.ID,
@@ -116,6 +142,22 @@ func (s *Sandbox) Execute(ctx context.Context, command []string) Result {
 		Stdout: stdout.String(),
 		Stderr: stderr.String(),
 		Status: status,
+	}
+}
+
+func execErrorResult(ctx context.Context, stdout, stderr string, err error) Result {
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		err = fmt.Errorf("%w: %v", ctxErr, err)
+	}
+	status := "failed"
+	if errors.Is(err, context.DeadlineExceeded) {
+		status = "timeout"
+	}
+	return Result{
+		Stdout: stdout,
+		Stderr: stderr,
+		Status: status,
+		Error:  err,
 	}
 }
 

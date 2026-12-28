@@ -20,12 +20,6 @@ func (p PythonExecutor) Execute(ctx context.Context, sb *sandbox.Sandbox) Result
 	metrics.RunDuration.WithLabelValues("python").
 		Observe(time.Since(runStart).Seconds())
 
-	elapsed := time.Since(start)
-
-	return Result{
-		Stdout:        res.Stdout,
-		Stderr:        res.Stderr,
-		Status:        res.Status,
-		ExecutionTime: elapsed.Milliseconds(),
-	}
+	runRes, _ := classifyResult(res, "runtime_error", time.Since(start))
+	return runRes
 }
