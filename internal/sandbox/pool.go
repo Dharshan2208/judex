@@ -220,6 +220,14 @@ func (pm *PoolManager) Release(ctx context.Context, container *WarmContainer) {
 	}
 }
 
+func (pm *PoolManager) UploadCode(ctx context.Context, c *WarmContainer, filename, content string) error {
+	return (&Sandbox{Container: c, Manager: pm}).UploadCode(ctx, filename, content)
+}
+
+func (pm *PoolManager) Execute(ctx context.Context, c *WarmContainer, command []string) Result {
+	return (&Sandbox{Container: c, Manager: pm}).Execute(ctx, command)
+}
+
 func (pm *PoolManager) Sanitize(ctx context.Context, c *WarmContainer) error {
 	logutil.Debug(ctx, "sanitizing container",
 		"container_id", c.ID,

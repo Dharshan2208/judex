@@ -2,18 +2,16 @@ package worker
 
 import (
 	"context"
+	"time"
 
 	"github.com/Dharshan2208/judex/internal/logutil"
-	"github.com/Dharshan2208/judex/internal/queue"
-	"github.com/Dharshan2208/judex/internal/sandbox"
-	"github.com/Dharshan2208/judex/internal/store"
 )
 
 type Pool struct {
 	Workers []*Worker
 }
 
-func NewPool(count int, q *queue.Queue, s *store.RedisStore, stats *queue.Stats, pm *sandbox.PoolManager) *Pool {
+func NewPool(count int, q JobQueue, s JobStore, stats JobStats, pm ContainerPool, jobTimeout ...time.Duration) *Pool {
 	pool := &Pool{}
 	logutil.Info(context.Background(), "creating worker pool",
 		"count", count,
@@ -22,7 +20,7 @@ func NewPool(count int, q *queue.Queue, s *store.RedisStore, stats *queue.Stats,
 	for i := 1; i <= count; i++ {
 		pool.Workers = append(
 			pool.Workers,
-			NewWorker(i, q, s, stats, pm),
+			NewWorker(i, q, s, stats, pm, jobTimeout...),
 		)
 	}
 

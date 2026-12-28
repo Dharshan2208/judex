@@ -2,17 +2,17 @@ package limiter
 
 import "github.com/redis/go-redis/v9"
 
-// allows script imeplemt a distributed token bucket rate limiter
-// it uses redis hash structure
-//   tokens       - available tokens in the bucket.
-//   last_refill  - timestamp (in milliseconds) when the bucket was last updated.
+// allowScript implements a distributed token bucket rate limiter.
+// It uses a Redis hash structure:
+//   tokens      - available tokens in the bucket.
+//   last_refill - timestamp (in milliseconds) when the bucket was last updated.
 //
 // ARGV:
 //   ARGV[1] - Bucket capacity (maximum number of tokens).
 //   ARGV[2] - Refill rate (tokens added per second).
 //   ARGV[3] - Current timestamp in milliseconds.
 //   ARGV[4] - TTL (expiration time in seconds) for the Redis key.
-
+//
 // Returns:
 //   1 -> Request is allowed.
 //   0 -> Request is rate limited.
@@ -42,8 +42,8 @@ var allowScript = redis.NewScript(`
 		lastRefill = now
 	end
 
-	-- Refill tokens
-	local elapsed = (now - lastRefill) / 1000.0
+	-- Refill tokens (clamp negative elapsed time on clock skew)
+	local elapsed = math.max(0, (now - lastRefill) / 1000.0)
 	tokens = math.min(
 		capacity,
 		tokens + (elapsed * refillRate)
@@ -67,7 +67,7 @@ var allowScript = redis.NewScript(`
 		now
 	)
 
-	-- Automcatically remove inactive buckets after ttl
+	-- Automatically remove inactive buckets after ttl
 	redis.call("EXPIRE", KEYS[1], ttl)
 
 	return allowed

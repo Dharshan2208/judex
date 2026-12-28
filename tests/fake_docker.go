@@ -3,6 +3,8 @@ package tests
 import (
 	"encoding/binary"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/docker/docker/client"
 )
@@ -18,18 +21,26 @@ type ExecResponse struct {
 	Stdout   string
 	Stderr   string
 	ExitCode int
+	Hang     bool
 }
 
 type FakeDocker struct {
 	t *testing.T
 
-	mu            sync.Mutex
-	nextExecID    int
-	Commands      [][]string
-	ExecResponses map[string]ExecResponse
-	FailStartExec map[string]bool
+	mu              sync.Mutex
+	nextContainerID int
+	nextExecID      int
+	Commands        [][]string
+	ExecResponses   map[string]ExecResponse
+	FailStartExec   map[string]bool
+	CreateFailures  int
+	StartFailures   int
+	CreatedIDs      []string
+	RemovedIDs      []string
+	UploadedCount   int
 
-	server *httptest.Server
+	hangNotify chan struct{}
+	server     *httptest.Server
 }
 
 func NewFakeDocker(t *testing.T) *FakeDocker {
@@ -38,10 +49,14 @@ func NewFakeDocker(t *testing.T) *FakeDocker {
 		t:             t,
 		ExecResponses: make(map[string]ExecResponse),
 		FailStartExec: make(map[string]bool),
+		hangNotify:    make(chan struct{}),
 	}
 
 	fd.server = httptest.NewServer(http.HandlerFunc(fd.handle))
-	t.Cleanup(fd.server.Close)
+	t.Cleanup(func() {
+		close(fd.hangNotify)
+		fd.server.Close()
+	})
 	return fd
 }
 
@@ -52,9 +67,8 @@ func (f *FakeDocker) NewClient(t *testing.T) *client.Client {
 		t.Fatalf("parse server url: %v", err)
 	}
 	cli, err := client.NewClientWithOpts(
-		client.WithHost("http://"+u.Host),
+		client.WithHost("tcp://"+u.Host),
 		client.WithVersion("1.44"),
-		client.WithHTTPClient(f.server.Client()),
 	)
 	if err != nil {
 		t.Fatalf("new docker client: %v", err)
@@ -69,19 +83,71 @@ func (f *FakeDocker) SetExecResponse(execID string, resp ExecResponse) {
 	f.ExecResponses[execID] = resp
 }
 
+func (f *FakeDocker) SetFailures(createFailures, startFailures int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.CreateFailures = createFailures
+	f.StartFailures = startFailures
+}
+
+func (f *FakeDocker) SnapshotCommands() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([][]string, len(f.Commands))
+	copy(out, f.Commands)
+	return out
+}
+
+func (f *FakeDocker) SnapshotRemoved() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.RemovedIDs))
+	copy(out, f.RemovedIDs)
+	return out
+}
+
 func (f *FakeDocker) handle(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	switch {
 	case r.Method == http.MethodPost && strings.Contains(p, "/containers/create"):
-		_ = json.NewEncoder(w).Encode(map[string]string{"Id": "container-1"})
+		f.mu.Lock()
+		if f.CreateFailures > 0 {
+			f.CreateFailures--
+			f.mu.Unlock()
+			http.Error(w, "create failed", http.StatusInternalServerError)
+			return
+		}
+		f.nextContainerID++
+		id := "ctr-" + strconv.Itoa(f.nextContainerID)
+		f.CreatedIDs = append(f.CreatedIDs, id)
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]string{"Id": id})
 		return
-	case r.Method == http.MethodPost && strings.Contains(p, "/start"):
+	case r.Method == http.MethodPost && strings.Contains(p, "/start") && !strings.Contains(p, "/exec/"):
+		f.mu.Lock()
+		fail := f.StartFailures > 0
+		if fail {
+			f.StartFailures--
+		}
+		f.mu.Unlock()
+		if fail {
+			http.Error(w, "start failed", http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	case r.Method == http.MethodPut && strings.Contains(p, "/archive"):
+		_, _ = io.Copy(io.Discard, r.Body)
+		f.mu.Lock()
+		f.UploadedCount++
+		f.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		return
 	case r.Method == http.MethodDelete && strings.Contains(p, "/containers/"):
+		id := p[strings.LastIndex(p, "/")+1:]
+		f.mu.Lock()
+		f.RemovedIDs = append(f.RemovedIDs, id)
+		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 		return
 	case r.Method == http.MethodPost && strings.Contains(p, "/kill"):
@@ -121,6 +187,7 @@ func (f *FakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request) {
 
 func (f *FakeDocker) handleExecStart(w http.ResponseWriter, r *http.Request) {
 	execID := pathSegmentBetween(r.URL.Path, "/exec/", "/start")
+	_, _ = io.Copy(io.Discard, r.Body)
 
 	f.mu.Lock()
 	resp := f.ExecResponses[execID]
@@ -131,9 +198,43 @@ func (f *FakeDocker) handleExecStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(muxStream(1, resp.Stdout))
-	_, _ = w.Write(muxStream(2, resp.Stderr))
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+		return
+	}
+	conn, bufrw, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+
+	_, _ = bufrw.WriteString("HTTP/1.1 101 Switching Protocols\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+	if resp.Stdout != "" {
+		_, _ = bufrw.Write(muxStream(1, resp.Stdout))
+	}
+	if resp.Stderr != "" {
+		_, _ = bufrw.Write(muxStream(2, resp.Stderr))
+	}
+	_ = bufrw.Flush()
+
+	if resp.Hang {
+		buf := make([]byte, 1)
+		readClosed := make(chan struct{})
+		go func() {
+			_, _ = conn.Read(buf)
+			close(readClosed)
+		}()
+		select {
+		case <-readClosed:
+		case <-f.hangNotify:
+		case <-time.After(2 * time.Second):
+		}
+		return
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+	}
 }
 
 func (f *FakeDocker) handleExecInspect(w http.ResponseWriter, r *http.Request) {

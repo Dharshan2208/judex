@@ -11,13 +11,35 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/Dharshan2208/judex/internal/app"
 	"github.com/Dharshan2208/judex/internal/logutil"
 	"github.com/Dharshan2208/judex/internal/models"
 	"github.com/Dharshan2208/judex/internal/store"
 )
 
 const maxRequestBodyBytes = 64 << 10
+
+type JobWriter interface {
+	Add(ctx context.Context, job *models.Job) error
+	Delete(ctx context.Context, id string) error
+}
+
+type JobReader interface {
+	Get(ctx context.Context, id string) (*models.Job, error)
+}
+
+type JobEnqueuer interface {
+	TryPush(ctx context.Context, job *models.Job) (bool, error)
+}
+
+type QueueInspector interface {
+	Len(ctx context.Context) (int64, error)
+	Cap() int64
+}
+
+type StatsCounter interface {
+	IncSubmitted(ctx context.Context) error
+	Snapshot(ctx context.Context) (submitted, completed, failed uint64, err error)
+}
 
 func writeJSON(ctx context.Context, w http.ResponseWriter, v any) {
 	data, err := json.Marshal(v)
@@ -32,7 +54,7 @@ func writeJSON(ctx context.Context, w http.ResponseWriter, v any) {
 	}
 }
 
-func SubmitHandler(application *app.App) http.HandlerFunc {
+func SubmitHandler(s JobWriter, q JobEnqueuer, stats StatsCounter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 
@@ -94,7 +116,7 @@ func SubmitHandler(application *app.App) http.HandlerFunc {
 			CreatedAt: time.Now(),
 		}
 
-		if err := application.Store.Add(ctx, job); err != nil {
+		if err := s.Add(ctx, job); err != nil {
 			logutil.Error(ctx, "submit: store add failed",
 				"job_id", job.ID,
 				"error", err,
@@ -103,9 +125,9 @@ func SubmitHandler(application *app.App) http.HandlerFunc {
 			return
 		}
 
-		pushed, err := application.Queue.TryPush(ctx, job)
+		pushed, err := q.TryPush(ctx, job)
 		if err != nil {
-			if delErr := application.Store.Delete(ctx, job.ID); delErr != nil {
+			if delErr := s.Delete(ctx, job.ID); delErr != nil {
 				logutil.Error(ctx, "submit: cleanup delete failed after push error",
 					"job_id", job.ID,
 					"error", delErr,
@@ -119,7 +141,7 @@ func SubmitHandler(application *app.App) http.HandlerFunc {
 			return
 		}
 		if !pushed {
-			if delErr := application.Store.Delete(ctx, job.ID); delErr != nil {
+			if delErr := s.Delete(ctx, job.ID); delErr != nil {
 				logutil.Error(ctx, "submit: cleanup delete failed after full queue",
 					"job_id", job.ID,
 					"error", delErr,
@@ -133,7 +155,7 @@ func SubmitHandler(application *app.App) http.HandlerFunc {
 			return
 		}
 
-		if err := application.Stats.IncSubmitted(ctx); err != nil {
+		if err := stats.IncSubmitted(ctx); err != nil {
 			logutil.Error(ctx, "submit: stats increment failed",
 				"job_id", job.ID,
 				"error", err,
@@ -153,7 +175,7 @@ func SubmitHandler(application *app.App) http.HandlerFunc {
 	}
 }
 
-func ResultHandler(application *app.App) http.HandlerFunc {
+func ResultHandler(s JobReader) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 
@@ -168,7 +190,7 @@ func ResultHandler(application *app.App) http.HandlerFunc {
 			return
 		}
 
-		job, err := application.Store.Get(ctx, id)
+		job, err := s.Get(ctx, id)
 		if errors.Is(err, store.ErrNotFound) {
 			logutil.Warn(ctx, "result: job not found",
 				"job_id", id,
@@ -196,7 +218,7 @@ func ResultHandler(application *app.App) http.HandlerFunc {
 	}
 }
 
-func HealthHandler(application *app.App) http.HandlerFunc {
+func HealthHandler(q QueueInspector, stats StatsCounter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 
@@ -205,14 +227,14 @@ func HealthHandler(application *app.App) http.HandlerFunc {
 			return
 		}
 
-		submitted, completed, failed, err := application.Stats.Snapshot(ctx)
+		submitted, completed, failed, err := stats.Snapshot(ctx)
 		if err != nil {
 			logutil.Error(ctx, "health: stats snapshot failed", "error", err)
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}
 
-		qLen, err := application.Queue.Len(ctx)
+		qLen, err := q.Len(ctx)
 		if err != nil {
 			logutil.Error(ctx, "health: queue length failed", "error", err)
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
@@ -223,7 +245,7 @@ func HealthHandler(application *app.App) http.HandlerFunc {
 			Status: "ok",
 
 			QueueLength: int(qLen),
-			QueueCap:    int(application.Queue.Cap()),
+			QueueCap:    int(q.Cap()),
 
 			Submitted: submitted,
 			Completed: completed,

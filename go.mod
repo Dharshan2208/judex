@@ -3,7 +3,6 @@ module github.com/Dharshan2208/judex
 go 1.25.0
 
 require (
-	github.com/agiledragon/gomonkey/v2 v2.14.0
 	github.com/alicebob/miniredis/v2 v2.38.0
 	github.com/docker/docker v28.5.2+incompatible
 	github.com/google/uuid v1.6.0

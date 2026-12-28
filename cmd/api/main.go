@@ -38,7 +38,7 @@ func main() {
 				middleware.PrometheusMetrics(
 					middleware.CORS(
 						middleware.RateLimit(ratelimiter, trustedProxies...)(
-							http.HandlerFunc(handler.SubmitHandler(application)),
+							http.HandlerFunc(handler.SubmitHandler(application.Store, application.Queue, application.Stats)),
 						),
 					),
 				),
@@ -51,7 +51,7 @@ func main() {
 			loggingMW(
 				middleware.PrometheusMetrics(
 					middleware.CORS(
-						http.HandlerFunc(handler.ResultHandler(application)),
+						http.HandlerFunc(handler.ResultHandler(application.Store)),
 					),
 				),
 			),
@@ -63,7 +63,7 @@ func main() {
 			loggingMW(
 				middleware.PrometheusMetrics(
 					middleware.CORS(
-						http.HandlerFunc(handler.HealthHandler(application)),
+						http.HandlerFunc(handler.HealthHandler(application.Queue, application.Stats)),
 					),
 				),
 			),

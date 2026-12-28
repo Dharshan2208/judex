@@ -9,24 +9,59 @@ import (
 	"github.com/Dharshan2208/judex/internal/models"
 	"github.com/Dharshan2208/judex/internal/queue"
 	"github.com/Dharshan2208/judex/internal/sandbox"
-	"github.com/Dharshan2208/judex/internal/store"
 )
+
+type JobQueue interface {
+	Claim(ctx context.Context) *queue.ClaimedJob
+	Ack(ctx context.Context, raw string) error
+}
+
+type JobStore interface {
+	Update(ctx context.Context, job *models.Job) error
+}
+
+type JobStats interface {
+	IncCompleted(ctx context.Context) error
+	IncFailed(ctx context.Context) error
+}
+
+type ContainerPool interface {
+	Acquire(ctx context.Context, lang string) (*sandbox.WarmContainer, error)
+	Release(ctx context.Context, container *sandbox.WarmContainer)
+	UploadCode(ctx context.Context, container *sandbox.WarmContainer, filename, content string) error
+	Execute(ctx context.Context, container *sandbox.WarmContainer, command []string) sandbox.Result
+}
+
+type containerRunner struct {
+	pool      ContainerPool
+	container *sandbox.WarmContainer
+}
+
+func (r containerRunner) Execute(ctx context.Context, command []string) sandbox.Result {
+	return r.pool.Execute(ctx, r.container, command)
+}
 
 type Worker struct {
 	ID          int
-	Queue       *queue.Queue
-	Store       *store.RedisStore
-	Stats       *queue.Stats
-	PoolManager *sandbox.PoolManager
+	Queue       JobQueue
+	Store       JobStore
+	Stats       JobStats
+	PoolManager ContainerPool
+	JobTimeout  time.Duration
 }
 
-func NewWorker(id int, q *queue.Queue, s *store.RedisStore, stats *queue.Stats, pm *sandbox.PoolManager) *Worker {
+func NewWorker(id int, q JobQueue, s JobStore, stats JobStats, pm ContainerPool, jobTimeout ...time.Duration) *Worker {
+	timeout := 30 * time.Second
+	if len(jobTimeout) > 0 && jobTimeout[0] > 0 {
+		timeout = jobTimeout[0]
+	}
 	return &Worker{
 		ID:          id,
 		Queue:       q,
 		Store:       s,
 		Stats:       stats,
 		PoolManager: pm,
+		JobTimeout:  timeout,
 	}
 }
 
@@ -85,8 +120,11 @@ func (w *Worker) Process(job *models.Job) {
 		)
 	}
 
-	// Context for the entire job lifecycle (max 30 s).
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	timeout := w.JobTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	filename, execLang := w.getExecutor(job.Language)
@@ -137,12 +175,6 @@ func (w *Worker) Process(job *models.Job) {
 		)
 	}()
 
-	// Wrap container in sandbox interface.
-	sb := &sandbox.Sandbox{
-		Container: warmContainer,
-		Manager:   w.PoolManager,
-	}
-
 	// Upload code to the container.
 	logutil.Debug(ctx, "worker: uploading code",
 		"worker_id", w.ID,
@@ -150,7 +182,7 @@ func (w *Worker) Process(job *models.Job) {
 		"container_id", warmContainer.ID,
 		"filename", filename,
 	)
-	if err := sb.UploadCode(ctx, filename, job.Code); err != nil {
+	if err := w.PoolManager.UploadCode(ctx, warmContainer, filename, job.Code); err != nil {
 		logutil.Error(ctx, "worker: code upload failed",
 			"worker_id", w.ID,
 			"job_id", job.ID,
@@ -165,7 +197,7 @@ func (w *Worker) Process(job *models.Job) {
 		"container_id", warmContainer.ID,
 	)
 
-	result := execLang.Execute(ctx, sb)
+	result := execLang.Execute(ctx, containerRunner{pool: w.PoolManager, container: warmContainer})
 
 	job.Result = models.RunResponse{
 		Stdout:        result.Stdout,
