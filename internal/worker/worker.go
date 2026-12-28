@@ -191,6 +191,7 @@ func (w *Worker) failJob(ctx context.Context, job *models.Job, status string) {
 		"status", status,
 	)
 	job.Status = status
+	job.CompletedAt = time.Now()
 	w.Store.Update(ctx, job)
 	w.Stats.IncFailed()
 }

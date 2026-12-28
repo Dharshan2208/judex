@@ -77,6 +77,9 @@ func TestWorkerProcessUnsupportedLanguage(t *testing.T) {
 	if got.Status != "unsupported language" {
 		t.Fatalf("expected unsupported language, got %s", got.Status)
 	}
+	if got.CompletedAt.IsZero() {
+		t.Fatalf("expected CompletedAt to be set on failed job")
+	}
 	_, _, failed := stats.Snapshot()
 	if failed != 1 {
 		t.Fatalf("expected failed=1, got %d", failed)

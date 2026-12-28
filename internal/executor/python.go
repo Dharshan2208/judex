@@ -5,12 +5,11 @@ import (
 	"time"
 
 	"github.com/Dharshan2208/judex/internal/metrics"
-	"github.com/Dharshan2208/judex/internal/sandbox"
 )
 
 type PythonExecutor struct{}
 
-func (p PythonExecutor) Execute(ctx context.Context, sb *sandbox.Sandbox) Result {
+func (p PythonExecutor) Execute(ctx context.Context, sb Runner) Result {
 	start := time.Now()
 	defer func() {
 		metrics.ExecutionDuration.WithLabelValues("python").Observe(time.Since(start).Seconds())

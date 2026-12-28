@@ -15,9 +15,12 @@ type Result struct {
 	ExecutionTime int64
 }
 
-// it has context and sandobx bcox it has all the warm containers
+type Runner interface {
+	Execute(ctx context.Context, command []string) sandbox.Result
+}
+
 type Executor interface {
-	Execute(ctx context.Context, sb *sandbox.Sandbox) Result
+	Execute(ctx context.Context, sb Runner) Result
 }
 
 func classifyResult(res sandbox.Result, failureStatus string, elapsed time.Duration) (Result, bool) {
