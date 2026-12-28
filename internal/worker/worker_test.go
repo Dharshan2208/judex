@@ -15,7 +15,7 @@ func TestWorkerProcessSuccess(t *testing.T) {
 	_, client := tests.NewMiniRedisClient(t)
 	q := queue.NewQueue(client, 10)
 	s := store.NewRedisStore(client)
-	stats := &queue.Stats{}
+	stats := queue.NewStats(client)
 	pm := &sandbox.PoolManager{}
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
@@ -30,13 +30,13 @@ func TestWorkerProcessSuccess(t *testing.T) {
 
 	w := NewWorker(1, q, s, stats, pm)
 	job := tests.NewJob("job-success", "python", "pending")
-	s.Add(context.Background(), job)
+	_ = s.Add(context.Background(), job)
 
 	w.Process(job)
 
-	got, ok := s.Get(context.Background(), job.ID)
-	if !ok {
-		t.Fatalf("job missing after process")
+	got, err := s.Get(context.Background(), job.ID)
+	if err != nil {
+		t.Fatalf("job missing after process: %v", err)
 	}
 	if got.Status != "completed" {
 		t.Fatalf("expected completed status, got %s", got.Status)
@@ -44,7 +44,10 @@ func TestWorkerProcessSuccess(t *testing.T) {
 	if got.Result.Stdout != "done\n" {
 		t.Fatalf("unexpected result stdout: %q", got.Result.Stdout)
 	}
-	_, completed, failed := stats.Snapshot()
+	_, completed, failed, err := stats.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("stats snapshot: %v", err)
+	}
 	if completed != 1 || failed != 0 {
 		t.Fatalf("unexpected stats completed=%d failed=%d", completed, failed)
 	}
@@ -54,7 +57,7 @@ func TestWorkerProcessUnsupportedLanguage(t *testing.T) {
 	_, client := tests.NewMiniRedisClient(t)
 	q := queue.NewQueue(client, 10)
 	s := store.NewRedisStore(client)
-	stats := &queue.Stats{}
+	stats := queue.NewStats(client)
 	pm := &sandbox.PoolManager{}
 	acquireCalled := false
 	patches := gomonkey.NewPatches()
@@ -66,7 +69,7 @@ func TestWorkerProcessUnsupportedLanguage(t *testing.T) {
 
 	w := NewWorker(1, q, s, stats, pm)
 	job := tests.NewJob("job-unsupported", "rust", "pending")
-	s.Add(context.Background(), job)
+	_ = s.Add(context.Background(), job)
 
 	w.Process(job)
 
@@ -80,7 +83,10 @@ func TestWorkerProcessUnsupportedLanguage(t *testing.T) {
 	if got.CompletedAt.IsZero() {
 		t.Fatalf("expected CompletedAt to be set on failed job")
 	}
-	_, _, failed := stats.Snapshot()
+	_, _, failed, err := stats.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("stats snapshot: %v", err)
+	}
 	if failed != 1 {
 		t.Fatalf("expected failed=1, got %d", failed)
 	}
@@ -90,7 +96,7 @@ func TestWorkerProcessAcquireError(t *testing.T) {
 	_, client := tests.NewMiniRedisClient(t)
 	q := queue.NewQueue(client, 10)
 	s := store.NewRedisStore(client)
-	stats := &queue.Stats{}
+	stats := queue.NewStats(client)
 	pm := &sandbox.PoolManager{}
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
@@ -100,7 +106,7 @@ func TestWorkerProcessAcquireError(t *testing.T) {
 
 	w := NewWorker(1, q, s, stats, pm)
 	job := tests.NewJob("job-acquire-err", "python", "pending")
-	s.Add(context.Background(), job)
+	_ = s.Add(context.Background(), job)
 
 	w.Process(job)
 
@@ -108,7 +114,10 @@ func TestWorkerProcessAcquireError(t *testing.T) {
 	if got.Status != "internal_error" {
 		t.Fatalf("expected internal_error due acquire failure, got %s", got.Status)
 	}
-	_, _, failed := stats.Snapshot()
+	_, _, failed, err := stats.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("stats snapshot: %v", err)
+	}
 	if failed != 1 {
 		t.Fatalf("expected failed=1, got %d", failed)
 	}

@@ -23,7 +23,7 @@ func testApp(t *testing.T, cap int64) *app.App {
 		Redis: client,
 		Queue: queue.NewQueue(client, cap),
 		Store: store.NewRedisStore(client),
-		Stats: &queue.Stats{},
+		Stats: queue.NewStats(client),
 	}
 }
 
@@ -134,9 +134,15 @@ func TestSubmitHandler(t *testing.T) {
 func TestResultHandlerAndHealth(t *testing.T) {
 	application := testApp(t, 10)
 	job := tests.NewJob("job-1", "go", "completed")
-	application.Store.Add(context.Background(), job)
-	application.Stats.IncSubmitted()
-	application.Stats.IncCompleted()
+	if err := application.Store.Add(context.Background(), job); err != nil {
+		t.Fatalf("seed job: %v", err)
+	}
+	if err := application.Stats.IncSubmitted(context.Background()); err != nil {
+		t.Fatalf("seed submitted: %v", err)
+	}
+	if err := application.Stats.IncCompleted(context.Background()); err != nil {
+		t.Fatalf("seed completed: %v", err)
+	}
 
 	t.Run("result_invalid_id", func(t *testing.T) {
 		for _, target := range []string{"/judex/result/", "/judex/result/a/b"} {
@@ -181,6 +187,45 @@ func TestResultHandlerAndHealth(t *testing.T) {
 		}
 		if resp.Submitted != 1 || resp.Completed != 1 {
 			t.Fatalf("unexpected health counts: %+v", resp)
+		}
+	})
+}
+
+func TestHandlersRedisErrors(t *testing.T) {
+	mr, client := tests.NewMiniRedisClient(t)
+	application := &app.App{
+		Redis: client,
+		Queue: queue.NewQueue(client, 10),
+		Store: store.NewRedisStore(client),
+		Stats: queue.NewStats(client),
+	}
+	mr.Close()
+
+	t.Run("submit_store_error_500", func(t *testing.T) {
+		body, _ := json.Marshal(models.RunRequest{Language: "python", Code: "print(1)"})
+		req := httptest.NewRequest(http.MethodPost, "/judex/run", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		SubmitHandler(application).ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d", rec.Code)
+		}
+	})
+
+	t.Run("result_store_error_500", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/judex/result/job-1", nil)
+		rec := httptest.NewRecorder()
+		ResultHandler(application).ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d", rec.Code)
+		}
+	})
+
+	t.Run("health_redis_error_503", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/health", nil)
+		rec := httptest.NewRecorder()
+		HealthHandler(application).ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d", rec.Code)
 		}
 	})
 }

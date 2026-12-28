@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -11,15 +13,23 @@ import (
 	"github.com/Dharshan2208/judex/internal/models"
 )
 
-const jobTTL = 24 * time.Hour
+const defaultJobTTL = 24 * time.Hour
+
+var ErrNotFound = errors.New("job not found")
 
 type RedisStore struct {
 	Client *redis.Client
+	TTL    time.Duration
 }
 
-func NewRedisStore(client *redis.Client) *RedisStore {
+func NewRedisStore(client *redis.Client, ttl ...time.Duration) *RedisStore {
+	jobTTL := defaultJobTTL
+	if len(ttl) > 0 && ttl[0] > 0 {
+		jobTTL = ttl[0]
+	}
 	return &RedisStore{
 		Client: client,
+		TTL:    jobTTL,
 	}
 }
 
@@ -27,23 +37,22 @@ func jobKey(id string) string {
 	return "job:" + id
 }
 
-func (s *RedisStore) Add(ctx context.Context, job *models.Job) {
+func (s *RedisStore) Add(ctx context.Context, job *models.Job) error {
 	data, err := json.Marshal(job)
 	if err != nil {
 		logutil.Error(ctx, "store: marshal failed",
 			"job_id", job.ID,
 			"error", err,
 		)
-		return
+		return fmt.Errorf("marshal job %s: %w", job.ID, err)
 	}
 
-	err = s.Client.Set(ctx, jobKey(job.ID), data, jobTTL).Err()
-	if err != nil {
+	if err := s.Client.Set(ctx, jobKey(job.ID), data, s.TTL).Err(); err != nil {
 		logutil.Error(ctx, "store: add failed",
 			"job_id", job.ID,
 			"error", err,
 		)
-		return
+		return fmt.Errorf("store add job %s: %w", job.ID, err)
 	}
 
 	logutil.Info(ctx, "store: job added",
@@ -51,15 +60,16 @@ func (s *RedisStore) Add(ctx context.Context, job *models.Job) {
 		"status", job.Status,
 		"language", job.Language,
 	)
+	return nil
 }
 
-func (s *RedisStore) Get(ctx context.Context, id string) (*models.Job, bool) {
+func (s *RedisStore) Get(ctx context.Context, id string) (*models.Job, error) {
 	data, err := s.Client.Get(ctx, jobKey(id)).Result()
-	if err == redis.Nil {
+	if errors.Is(err, redis.Nil) {
 		logutil.Debug(ctx, "store: job not found",
 			"job_id", id,
 		)
-		return nil, false
+		return nil, ErrNotFound
 	}
 
 	if err != nil {
@@ -67,7 +77,7 @@ func (s *RedisStore) Get(ctx context.Context, id string) (*models.Job, bool) {
 			"job_id", id,
 			"error", err,
 		)
-		return nil, false
+		return nil, fmt.Errorf("store get job %s: %w", id, err)
 	}
 
 	var job models.Job
@@ -77,33 +87,32 @@ func (s *RedisStore) Get(ctx context.Context, id string) (*models.Job, bool) {
 			"error", err,
 			"raw_data_len", len(data),
 		)
-		return nil, false
+		return nil, fmt.Errorf("unmarshal job %s: %w", id, err)
 	}
 
 	logutil.Debug(ctx, "store: job found",
 		"job_id", job.ID,
 		"status", job.Status,
 	)
-	return &job, true
+	return &job, nil
 }
 
-func (s *RedisStore) Update(ctx context.Context, job *models.Job) {
+func (s *RedisStore) Update(ctx context.Context, job *models.Job) error {
 	data, err := json.Marshal(job)
 	if err != nil {
 		logutil.Error(ctx, "store: update marshal failed",
 			"job_id", job.ID,
 			"error", err,
 		)
-		return
+		return fmt.Errorf("marshal job %s: %w", job.ID, err)
 	}
 
-	err = s.Client.Set(ctx, jobKey(job.ID), data, jobTTL).Err()
-	if err != nil {
+	if err := s.Client.Set(ctx, jobKey(job.ID), data, s.TTL).Err(); err != nil {
 		logutil.Error(ctx, "store: update failed",
 			"job_id", job.ID,
 			"error", err,
 		)
-		return
+		return fmt.Errorf("store update job %s: %w", job.ID, err)
 	}
 
 	logutil.Info(ctx, "store: job updated",
@@ -111,24 +120,25 @@ func (s *RedisStore) Update(ctx context.Context, job *models.Job) {
 		"status", job.Status,
 		"language", job.Language,
 	)
+	return nil
 }
 
-func (s *RedisStore) Delete(ctx context.Context, id string) {
-	err := s.Client.Del(ctx, jobKey(id)).Err()
-	if err != nil {
+func (s *RedisStore) Delete(ctx context.Context, id string) error {
+	if err := s.Client.Del(ctx, jobKey(id)).Err(); err != nil {
 		logutil.Error(ctx, "store: delete failed",
 			"job_id", id,
 			"error", err,
 		)
-		return
+		return fmt.Errorf("store delete job %s: %w", id, err)
 	}
 
 	logutil.Info(ctx, "store: job deleted",
 		"job_id", id,
 	)
+	return nil
 }
 
-func (s *RedisStore) Cleanup(ctx context.Context, ttl time.Duration) int {
+func (s *RedisStore) Cleanup(ctx context.Context, ttl time.Duration) (int, error) {
 	iter := s.Client.Scan(ctx, 0, "job:*", 100).Iterator()
 
 	removed := 0
@@ -190,10 +200,11 @@ func (s *RedisStore) Cleanup(ctx context.Context, ttl time.Duration) int {
 		logutil.Error(ctx, "store: cleanup scan failed",
 			"error", err,
 		)
+		return removed, fmt.Errorf("cleanup scan: %w", err)
 	}
 	logutil.Info(ctx, "store: cleanup completed",
 		"removed_jobs", removed,
 	)
 
-	return removed
+	return removed, nil
 }

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,9 +14,23 @@ import (
 	"github.com/Dharshan2208/judex/internal/app"
 	"github.com/Dharshan2208/judex/internal/logutil"
 	"github.com/Dharshan2208/judex/internal/models"
+	"github.com/Dharshan2208/judex/internal/store"
 )
 
 const maxRequestBodyBytes = 64 << 10
+
+func writeJSON(ctx context.Context, w http.ResponseWriter, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		logutil.Error(ctx, "json marshal failed", "error", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if _, err := w.Write(data); err != nil {
+		logutil.Error(ctx, "write response failed", "error", err)
+	}
+}
 
 func SubmitHandler(application *app.App) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -79,10 +94,37 @@ func SubmitHandler(application *app.App) http.HandlerFunc {
 			CreatedAt: time.Now(),
 		}
 
-		application.Store.Add(ctx, job)
+		if err := application.Store.Add(ctx, job); err != nil {
+			logutil.Error(ctx, "submit: store add failed",
+				"job_id", job.ID,
+				"error", err,
+			)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
 
-		if ok := application.Queue.TryPush(ctx, job); !ok {
-			application.Store.Delete(ctx, job.ID)
+		pushed, err := application.Queue.TryPush(ctx, job)
+		if err != nil {
+			if delErr := application.Store.Delete(ctx, job.ID); delErr != nil {
+				logutil.Error(ctx, "submit: cleanup delete failed after push error",
+					"job_id", job.ID,
+					"error", delErr,
+				)
+			}
+			logutil.Error(ctx, "submit: queue push failed",
+				"job_id", job.ID,
+				"error", err,
+			)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		if !pushed {
+			if delErr := application.Store.Delete(ctx, job.ID); delErr != nil {
+				logutil.Error(ctx, "submit: cleanup delete failed after full queue",
+					"job_id", job.ID,
+					"error", delErr,
+				)
+			}
 			logutil.Warn(ctx, "submit: queue full, job rejected",
 				"job_id", job.ID,
 				"language", job.Language,
@@ -91,7 +133,12 @@ func SubmitHandler(application *app.App) http.HandlerFunc {
 			return
 		}
 
-		application.Stats.IncSubmitted()
+		if err := application.Stats.IncSubmitted(ctx); err != nil {
+			logutil.Error(ctx, "submit: stats increment failed",
+				"job_id", job.ID,
+				"error", err,
+			)
+		}
 		logutil.Info(ctx, "job submitted",
 			"job_id", job.ID,
 			"language", job.Language,
@@ -102,8 +149,7 @@ func SubmitHandler(application *app.App) http.HandlerFunc {
 			Status: "pending",
 		}
 
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(response)
+		writeJSON(ctx, w, response)
 	}
 }
 
@@ -122,12 +168,20 @@ func ResultHandler(application *app.App) http.HandlerFunc {
 			return
 		}
 
-		job, exists := application.Store.Get(ctx, id)
-		if !exists {
+		job, err := application.Store.Get(ctx, id)
+		if errors.Is(err, store.ErrNotFound) {
 			logutil.Warn(ctx, "result: job not found",
 				"job_id", id,
 			)
 			http.Error(w, "job not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			logutil.Error(ctx, "result: store get failed",
+				"job_id", id,
+				"error", err,
+			)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
 		}
 
@@ -138,8 +192,7 @@ func ResultHandler(application *app.App) http.HandlerFunc {
 
 		response := models.NewJobResponse(job)
 
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(response)
+		writeJSON(ctx, w, response)
 	}
 }
 
@@ -152,12 +205,24 @@ func HealthHandler(application *app.App) http.HandlerFunc {
 			return
 		}
 
-		submitted, completed, failed := application.Stats.Snapshot()
+		submitted, completed, failed, err := application.Stats.Snapshot(ctx)
+		if err != nil {
+			logutil.Error(ctx, "health: stats snapshot failed", "error", err)
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+
+		qLen, err := application.Queue.Len(ctx)
+		if err != nil {
+			logutil.Error(ctx, "health: queue length failed", "error", err)
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
 
 		resp := models.HealthResponse{
 			Status: "ok",
 
-			QueueLength: int(application.Queue.Len(ctx)),
+			QueueLength: int(qLen),
 			QueueCap:    int(application.Queue.Cap()),
 
 			Submitted: submitted,
@@ -173,7 +238,6 @@ func HealthHandler(application *app.App) http.HandlerFunc {
 			"failed", resp.Failed,
 		)
 
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp)
+		writeJSON(ctx, w, resp)
 	}
 }

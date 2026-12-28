@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -10,31 +11,55 @@ import (
 )
 
 func TestRedisStoreAddGetUpdateDelete(t *testing.T) {
-	_, client := tests.NewMiniRedisClient(t)
+	mr, client := tests.NewMiniRedisClient(t)
 	s := NewRedisStore(client)
 
-	job := tests.NewJob("job-1", "python", "pending")
-	s.Add(context.Background(), job)
+	if _, err := s.Get(context.Background(), "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing key, got %v", err)
+	}
 
-	stored, ok := s.Get(context.Background(), job.ID)
-	if !ok {
-		t.Fatalf("expected job in store")
+	job := tests.NewJob("job-1", "python", "pending")
+	if err := s.Add(context.Background(), job); err != nil {
+		t.Fatalf("add job: %v", err)
+	}
+
+	stored, err := s.Get(context.Background(), job.ID)
+	if err != nil {
+		t.Fatalf("expected job in store, got %v", err)
 	}
 	if stored.Status != "pending" {
 		t.Fatalf("unexpected status: %s", stored.Status)
 	}
 
 	job.Status = "completed"
-	s.Update(context.Background(), job)
-
-	stored, ok = s.Get(context.Background(), job.ID)
-	if !ok || stored.Status != "completed" {
-		t.Fatalf("expected updated job, got ok=%v status=%v", ok, stored.Status)
+	if err := s.Update(context.Background(), job); err != nil {
+		t.Fatalf("update job: %v", err)
 	}
 
-	s.Delete(context.Background(), job.ID)
-	if _, ok := s.Get(context.Background(), job.ID); ok {
-		t.Fatalf("expected deleted job to be missing")
+	stored, err = s.Get(context.Background(), job.ID)
+	if err != nil || stored.Status != "completed" {
+		t.Fatalf("expected updated job, got err=%v stored=%+v", err, stored)
+	}
+
+	if err := s.Delete(context.Background(), job.ID); err != nil {
+		t.Fatalf("delete job: %v", err)
+	}
+	if _, err := s.Get(context.Background(), job.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+
+	mr.Close()
+	if err := s.Add(context.Background(), job); err == nil {
+		t.Fatalf("expected add error when redis closed")
+	}
+	if _, err := s.Get(context.Background(), job.ID); err == nil || errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected connection error when redis closed, got %v", err)
+	}
+	if err := s.Update(context.Background(), job); err == nil {
+		t.Fatalf("expected update error when redis closed")
+	}
+	if err := s.Delete(context.Background(), job.ID); err == nil {
+		t.Fatalf("expected delete error when redis closed")
 	}
 }
 
@@ -43,8 +68,8 @@ func TestRedisStoreGetInvalidPayload(t *testing.T) {
 	s := NewRedisStore(client)
 
 	tests.MustSetRaw(t, client, "job:bad", "{not-json")
-	if _, ok := s.Get(context.Background(), "bad"); ok {
-		t.Fatalf("expected invalid payload lookup to fail")
+	if _, err := s.Get(context.Background(), "bad"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected unmarshal error, got %v", err)
 	}
 }
 
@@ -59,22 +84,27 @@ func TestRedisStoreCleanup(t *testing.T) {
 		{ID: "running", Status: "running", CreatedAt: now.Add(-2 * time.Hour)},
 	}
 	for _, j := range jobs {
-		s.Add(context.Background(), j)
+		if err := s.Add(context.Background(), j); err != nil {
+			t.Fatalf("seed job %s: %v", j.ID, err)
+		}
 	}
 	tests.MustSetRaw(t, client, "job:invalid", "{invalid")
 
-	removed := s.Cleanup(context.Background(), 30*time.Minute)
+	removed, err := s.Cleanup(context.Background(), 30*time.Minute)
+	if err != nil {
+		t.Fatalf("cleanup error: %v", err)
+	}
 	if removed != 1 {
 		t.Fatalf("expected 1 cleanup removal, got %d", removed)
 	}
 
-	if _, ok := s.Get(context.Background(), "old-done"); ok {
-		t.Fatalf("expected old completed job to be removed")
+	if _, err := s.Get(context.Background(), "old-done"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected old completed job to be removed, got %v", err)
 	}
-	if _, ok := s.Get(context.Background(), "new-done"); !ok {
-		t.Fatalf("expected recently completed job to remain")
+	if _, err := s.Get(context.Background(), "new-done"); err != nil {
+		t.Fatalf("expected recently completed job to remain, got %v", err)
 	}
-	if _, ok := s.Get(context.Background(), "running"); !ok {
-		t.Fatalf("expected running job to remain")
+	if _, err := s.Get(context.Background(), "running"); err != nil {
+		t.Fatalf("expected running job to remain, got %v", err)
 	}
 }

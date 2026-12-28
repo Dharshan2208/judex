@@ -18,7 +18,13 @@ func Start(s *store.RedisStore, ttl time.Duration) {
 	go func() {
 		for {
 			time.Sleep(time.Minute)
-			removed := s.Cleanup(ctx, ttl)
+			removed, err := s.Cleanup(ctx, ttl)
+			if err != nil {
+				logutil.Error(ctx, "cleanup failed",
+					"error", err,
+				)
+				continue
+			}
 
 			if removed > 0 {
 				logutil.Info(ctx, "cleanup completed",

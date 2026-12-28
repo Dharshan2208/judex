@@ -18,7 +18,7 @@ func main() {
 	application := app.NewWorker()
 
 	cleanup.Start(application.Store, 15*time.Minute)
-	application.Queue.StartRecovery(application.Store, 5*time.Minute)
+	application.Queue.StartRecovery(context.Background(), application.Store, 5*time.Minute)
 	application.Pool.Start()
 
 	logutil.Info(context.Background(), "worker service running (with warm pool)")

@@ -31,30 +31,38 @@ func NewWorker(id int, q *queue.Queue, s *store.RedisStore, stats *queue.Stats, 
 }
 
 func (w *Worker) Start() {
-	logutil.Info(context.Background(), "worker started",
+	ctx := context.Background()
+	logutil.Info(ctx, "worker started",
 		"worker_id", w.ID,
 	)
 
 	for {
-		claimed := w.Queue.Claim()
+		claimed := w.Queue.Claim(ctx)
 		if claimed == nil {
-			logutil.Debug(context.Background(), "worker: no job claimed, retrying",
+			logutil.Debug(ctx, "worker: no job claimed, retrying",
 				"worker_id", w.ID,
 			)
 			continue
 		}
-		logutil.Debug(context.Background(), "worker: job claimed",
+		logutil.Debug(ctx, "worker: job claimed",
 			"worker_id", w.ID,
 			"job_id", claimed.Job.ID,
 			"language", claimed.Job.Language,
 		)
 
 		w.Process(claimed.Job)
-		w.Queue.Ack(claimed.Raw)
-		logutil.Debug(context.Background(), "worker: job acknowledged",
-			"worker_id", w.ID,
-			"job_id", claimed.Job.ID,
-		)
+		if err := w.Queue.Ack(ctx, claimed.Raw); err != nil {
+			logutil.Error(ctx, "worker: failed to acknowledge job",
+				"worker_id", w.ID,
+				"job_id", claimed.Job.ID,
+				"error", err,
+			)
+		} else {
+			logutil.Debug(ctx, "worker: job acknowledged",
+				"worker_id", w.ID,
+				"job_id", claimed.Job.ID,
+			)
+		}
 	}
 }
 
@@ -69,7 +77,13 @@ func (w *Worker) Process(job *models.Job) {
 
 	job.Status = "running"
 	job.ClaimedAt = time.Now()
-	w.Store.Update(context.Background(), job)
+	if err := w.Store.Update(context.Background(), job); err != nil {
+		logutil.Error(context.Background(), "worker: failed to persist running status",
+			"worker_id", w.ID,
+			"job_id", job.ID,
+			"error", err,
+		)
+	}
 
 	// Context for the entire job lifecycle (max 30 s).
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -163,14 +177,32 @@ func (w *Worker) Process(job *models.Job) {
 
 	if result.Status == "success" {
 		job.Status = "completed"
-		w.Stats.IncCompleted()
+		if err := w.Stats.IncCompleted(ctx); err != nil {
+			logutil.Error(ctx, "worker: failed to increment completed stat",
+				"worker_id", w.ID,
+				"job_id", job.ID,
+				"error", err,
+			)
+		}
 	} else {
 		job.Status = result.Status
-		w.Stats.IncFailed()
+		if err := w.Stats.IncFailed(ctx); err != nil {
+			logutil.Error(ctx, "worker: failed to increment failed stat",
+				"worker_id", w.ID,
+				"job_id", job.ID,
+				"error", err,
+			)
+		}
 	}
 
 	job.CompletedAt = time.Now()
-	w.Store.Update(ctx, job)
+	if err := w.Store.Update(ctx, job); err != nil {
+		logutil.Error(ctx, "worker: failed to persist job result",
+			"worker_id", w.ID,
+			"job_id", job.ID,
+			"error", err,
+		)
+	}
 
 	logutil.Info(ctx, "worker: job finished",
 		"worker_id", w.ID,
@@ -192,8 +224,20 @@ func (w *Worker) failJob(ctx context.Context, job *models.Job, status string) {
 	)
 	job.Status = status
 	job.CompletedAt = time.Now()
-	w.Store.Update(ctx, job)
-	w.Stats.IncFailed()
+	if err := w.Store.Update(ctx, job); err != nil {
+		logutil.Error(ctx, "worker: failed to persist failure status",
+			"worker_id", w.ID,
+			"job_id", job.ID,
+			"error", err,
+		)
+	}
+	if err := w.Stats.IncFailed(ctx); err != nil {
+		logutil.Error(ctx, "worker: failed to increment failed stat",
+			"worker_id", w.ID,
+			"job_id", job.ID,
+			"error", err,
+		)
+	}
 }
 
 func (w *Worker) getExecutor(lang string) (string, executor.Executor) {

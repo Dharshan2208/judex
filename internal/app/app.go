@@ -41,7 +41,7 @@ func newApp(role string, workerCount int) *App {
 	redisClient := redisclient.New()
 	q := queue.NewQueue(redisClient, 1000)
 	s := store.NewRedisStore(redisClient)
-	stats := &queue.Stats{}
+	stats := queue.NewStats(redisClient)
 
 	var p *worker.Pool
 	var pm *sandbox.PoolManager
