@@ -178,8 +178,8 @@ Current sandbox settings:
 Clone the repository and install Go dependencies:
 
 ```bash
-git clone https://github.com/Dharshan2208/code-compiler.git
-cd code-compiler
+git clone https://github.com/Dharshan2208/judex.git
+cd judex
 go mod download
 ```
 
