@@ -43,15 +43,15 @@ type APIConfig struct {
 }
 
 type WorkerConfig struct {
-	Count            int
-	QueueCapacity    int64
-	MetricsAddr      string
-	JobTTL           time.Duration
-	JobTimeout       time.Duration
-	CleanupAge       time.Duration
-	CleanupInterval  time.Duration
-	RecoveryAge      time.Duration
-	RecoveryInterval time.Duration
+	Count             int
+	QueueCapacity     int64
+	MetricsAddr       string
+	JobTTL            time.Duration
+	JobTimeout        time.Duration
+	CleanupAge        time.Duration
+	CleanupInterval   time.Duration
+	RecoveryAge       time.Duration
+	RecoveryInterval  time.Duration
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
