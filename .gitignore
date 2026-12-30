@@ -9,6 +9,7 @@ grafana-data/
 bin/
 *.out
 coverage.out
+benchmarks/results/
 
 .DS_Store
 .idea/

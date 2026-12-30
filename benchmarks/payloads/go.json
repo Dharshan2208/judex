@@ -1,0 +1,1 @@
+{"language":"go","code":"package main\nimport \"fmt\"\nfunc main(){s:=0;for i:=0;i<1000;i++{s+=i};fmt.Println(s)}"}

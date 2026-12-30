@@ -1,0 +1,1 @@
+{"language":"python","code":"print(sum(range(1000)))"}

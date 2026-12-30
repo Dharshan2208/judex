@@ -26,6 +26,7 @@ The project is useful as a reference implementation for building the backend pie
 - [Observability](#observability)
 - [Development](#development)
 - [Testing](#testing)
+- [Benchmarks](#benchmarks)
 
 ## Features
 
@@ -237,12 +238,13 @@ cp .env.example .env
 | `API_ADDR` | `:8080` | API | HTTP listen address. |
 | `CORS_ALLOWED_ORIGINS` | `*` | API | `Access-Control-Allow-Origin` header value. |
 | `TRUSTED_PROXIES` | empty (trust none) | API | Comma-separated proxy IPs or CIDRs allowed to set `X-Forwarded-For` / `X-Real-IP`. |
+| `RATE_LIMIT_ENABLED` | `true` | API | Enable or disable token bucket rate limiting on `POST /judex/run`. |
 | `RATE_LIMIT_CAPACITY` | `10` | API | Token bucket burst capacity. |
 | `RATE_LIMIT_REFILL_RATE` | `1` | API | Tokens added per second. |
 | `RATE_LIMIT_TTL` | `1800s` | API | Redis key expiration duration for limiter buckets. |
 | `WORKER_METRICS_ADDR` | `:8081` | worker | Worker Prometheus metrics listen address. |
 | `WORKER_COUNT` | `4` | worker | Worker goroutines and warm containers per language. |
-| `QUEUE_CAPACITY` | `1000` | API, worker | Maximum combined pending + processing queue depth. |
+| `QUEUE_CAPACITY` | `1000` | API, worker | Maximum combined pending + processing queue depth (positive integer or `max`). |
 | `JOB_TTL` | `24h` | API, worker | Redis job record TTL. |
 | `JOB_TIMEOUT` | `30s` | worker | Maximum per-job execution duration. |
 | `CLEANUP_AGE` | `15m` | worker | Minimum completed job age before periodic cleanup deletes it. |
@@ -495,6 +497,19 @@ make lint
 ```
 
 The test suite uses helpers under `tests/`, including Redis test helpers and fake Docker behavior for sandbox-adjacent tests.
+
+## Benchmarks
+
+Benchmark tooling, `bombardier` suites, concurrent end-to-end load tests, and benchmark environment overrides live in [benchmarks/README.md](benchmarks/README.md).
+
+Quick start:
+
+```bash
+make bench-up
+make bench-bombardier
+make bench-load
+make bench-down
+```
 
 ## License
 

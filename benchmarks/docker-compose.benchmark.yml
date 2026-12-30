@@ -1,0 +1,26 @@
+services:
+  redis:
+    ports: !override
+      - "127.0.0.1:${BENCH_REDIS_PORT:-6379}:6379"
+
+  api:
+    ports: !override
+      - "127.0.0.1:${BENCH_API_PORT:-8080}:8080"
+    environment:
+      RATE_LIMIT_ENABLED: "false"
+      QUEUE_CAPACITY: "max"
+      LOG_LEVEL: "${BENCH_LOG_LEVEL:-warn}"
+      HTTP_READ_TIMEOUT: "${HTTP_READ_TIMEOUT:-30s}"
+      HTTP_WRITE_TIMEOUT: "${HTTP_WRITE_TIMEOUT:-60s}"
+
+  worker:
+    ports: !override
+      - "127.0.0.1:${BENCH_WORKER_METRICS_PORT:-8081}:8081"
+    environment:
+      QUEUE_CAPACITY: "max"
+      WORKER_COUNT: "${WORKER_COUNT:-4}"
+      LOG_LEVEL: "${BENCH_LOG_LEVEL:-warn}"
+      JOB_TIMEOUT: "${JOB_TIMEOUT:-30s}"
+      SANDBOX_MEMORY_MB: "${SANDBOX_MEMORY_MB:-256}"
+      SANDBOX_CPUS: "${SANDBOX_CPUS:-1.0}"
+      SANDBOX_PIDS_LIMIT: "${SANDBOX_PIDS_LIMIT:-64}"
