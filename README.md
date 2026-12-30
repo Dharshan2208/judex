@@ -17,10 +17,8 @@ The project is useful as a reference implementation for building the backend pie
 
 - [Features](#features)
 - [Architecture](#architecture)
-- [Project Structure](#project-structure)
 - [Prerequisites](#prerequisites)
 - [Quick Start](#quick-start)
-- [Configuration](#configuration)
 - [API Reference](#api-reference)
 - [Docker Setup](#docker-setup)
 - [Observability](#observability)
@@ -42,77 +40,13 @@ The project is useful as a reference implementation for building the backend pie
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    Client["Client / Frontend"]
-    API["API service<br/>:8080"]
-    RateLimit["Redis token bucket<br/>10 burst, 1 token/sec"]
-    Redis[("Redis<br/>job store + queues")]
-    Worker["Worker service<br/>4 goroutines<br/>metrics :8081"]
-    Docker["Docker Engine"]
-    Metrics["Prometheus<br/>:9090"]
-    Logs["Loki + Promtail<br/>:3100"]
-    Grafana["Grafana<br/>:3000"]
-
-    Client -->|"POST /judex/run"| API
-    Client -->|"GET /judex/result/{id}"| API
-    Client -->|"GET /health"| API
-
-    API --> RateLimit
-    RateLimit <--> Redis
-    API -->|"enqueue job"| Redis
-
-    Worker -->|"BLMOVE pending -> processing"| Redis
-    Worker -->|"update result"| Redis
-    Worker --> Docker
-
-    Docker --> Python["judex-python"]
-    Docker --> C["judex-c"]
-    Docker --> CPP["judex-cpp"]
-    Docker --> Go["judex-go"]
-    Docker --> Java["judex-java"]
-
-    Metrics --> API
-    Metrics --> Worker
-    Logs --> API
-    Logs --> Worker
-    Grafana --> Metrics
-    Grafana --> Logs
-```
+![Judex Architecture](docs/architecture.png)
+*Generated with Excalidraw MCP (`excalimcp`). Editable source: [docs/architecture.excalidraw](docs/architecture.excalidraw).*
 
 ### Execution Flow
 
-```mermaid
-sequenceDiagram
-    participant Client
-    participant API
-    participant Redis
-    participant Worker
-    participant Sandbox as Warm sandbox container
-
-    Client->>API: POST /judex/run
-    API->>Redis: EVAL token bucket script
-
-    alt rate limited
-        API-->>Client: 429 Rate limit exceeded
-    else accepted
-        API->>Redis: SET job:{id} status=pending
-        API->>Redis: LPUSH pending_jobs
-        API-->>Client: 200 { job_id, status }
-    end
-
-    Worker->>Redis: BLMOVE pending_jobs -> processing_jobs
-    Worker->>Redis: SET job:{id} status=running
-    Worker->>Sandbox: upload source file
-    Worker->>Sandbox: compile and/or run command
-    Sandbox-->>Worker: stdout, stderr, status
-    Worker->>Redis: SET job:{id} final result
-    Worker->>Redis: LREM processing_jobs
-
-    Client->>API: GET /judex/result/{job_id}
-    API->>Redis: GET job:{id}
-    API-->>Client: job status and result
-```
+![Judex Execution Flow](docs/execution-flow.png)
+*Generated with Excalidraw MCP (`excalimcp`). Editable source: [docs/execution-flow.excalidraw](docs/execution-flow.excalidraw).*
 
 ### Sandbox Model
 
@@ -130,41 +64,6 @@ Current sandbox settings:
 | Linux capabilities | dropped (`ALL`) |
 | Security option | `no-new-privileges` |
 | Per-job context timeout | `30s` |
-
-## Project Structure
-
-```text
-.
-├── cmd/
-│   ├── api/                  # HTTP API entrypoint
-│   └── worker/               # worker service entrypoint
-├── docker/                   # sandbox images for each language
-│   ├── c/
-│   ├── cpp/
-│   ├── go/
-│   ├── java/
-│   └── python/
-├── internal/
-│   ├── cleanup/              # completed job cleanup
-│   ├── config/               # centralized env configuration
-│   ├── executor/             # language-specific compile/run logic
-│   ├── handler/              # HTTP handlers
-│   ├── limiter/              # Redis Lua token bucket
-│   ├── middleware/           # CORS, logging, metrics, request IDs
-│   ├── metrics/              # Prometheus collectors
-│   ├── queue/                # Redis queue, stats, and recovery logic
-│   ├── redisclient/          # Redis client initialization
-│   ├── sandbox/              # Docker warm container pool
-│   ├── store/                # Redis job storage
-│   └── worker/               # worker pool and job processor
-├── tests/                    # shared test helpers
-├── docker-compose.yml        # local runtime and observability stack
-├── prometheus.yml            # Prometheus scrape config
-├── loki-config.yaml          # Loki config
-├── promtail-config.yaml      # Promtail Docker log discovery
-├── Dockerfile                # API/worker service image
-└── Makefile                  # common development commands
-```
 
 ## Prerequisites
 
@@ -220,41 +119,6 @@ Poll the result:
 ```bash
 curl -sS http://localhost:8080/judex/result/<job_id>
 ```
-
-## Configuration
-
-Judex reads environment variables directly and also attempts to load a local `.env` file. Copy `.env.example` to `.env` to configure local overrides:
-
-```bash
-cp .env.example .env
-```
-
-| Variable | Default | Used by | Description |
-| --- | --- | --- | --- |
-| `LOG_LEVEL` | `info` | API, worker | Minimum log level (`debug`, `info`, `warn`, `error`). |
-| `REDIS_ADDR` | `localhost:6379` | API, worker | Redis address. Compose sets this to `redis:6379`. |
-| `REDIS_PASSWORD` | empty | API, worker | Optional Redis password. |
-| `REDIS_DB` | `0` | API, worker | Redis database index. |
-| `API_ADDR` | `:8080` | API | HTTP listen address. |
-| `CORS_ALLOWED_ORIGINS` | `*` | API | `Access-Control-Allow-Origin` header value. |
-| `TRUSTED_PROXIES` | empty (trust none) | API | Comma-separated proxy IPs or CIDRs allowed to set `X-Forwarded-For` / `X-Real-IP`. |
-| `RATE_LIMIT_ENABLED` | `true` | API | Enable or disable token bucket rate limiting on `POST /judex/run`. |
-| `RATE_LIMIT_CAPACITY` | `10` | API | Token bucket burst capacity. |
-| `RATE_LIMIT_REFILL_RATE` | `1` | API | Tokens added per second. |
-| `RATE_LIMIT_TTL` | `1800s` | API | Redis key expiration duration for limiter buckets. |
-| `WORKER_METRICS_ADDR` | `:8081` | worker | Worker Prometheus metrics listen address. |
-| `WORKER_COUNT` | `4` | worker | Worker goroutines and warm containers per language. |
-| `QUEUE_CAPACITY` | `1000` | API, worker | Maximum combined pending + processing queue depth (positive integer or `max`). |
-| `JOB_TTL` | `24h` | API, worker | Redis job record TTL. |
-| `JOB_TIMEOUT` | `30s` | worker | Maximum per-job execution duration. |
-| `CLEANUP_AGE` | `15m` | worker | Minimum completed job age before periodic cleanup deletes it. |
-| `RECOVERY_AGE` | `5m` | worker | Minimum running age before stuck-job recovery requeues a job. |
-| `SANDBOX_MEMORY_MB` | `256` | worker | Container memory limit in MiB. |
-| `SANDBOX_CPUS` | `1.0` | worker | Container CPU quota. |
-| `SANDBOX_PIDS_LIMIT` | `64` | worker | Container PID limit. |
-| `SHUTDOWN_TIMEOUT` | `15s` | API, worker | Graceful shutdown timeout on `SIGINT`/`SIGTERM`. |
-
-See [.env.example](.env.example) for a full template.
 
 ## API Reference
 
