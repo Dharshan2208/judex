@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -194,5 +195,21 @@ func TestRecoverStuckPreservesJobOnStoreError(t *testing.T) {
 
 	if got, err := q.ProcessingLen(ctx); err != nil || got != 1 {
 		t.Fatalf("expected job preserved in processing queue on transient error, got %d err=%v", got, err)
+	}
+}
+
+func TestTryPushWithMaxCapacity(t *testing.T) {
+	_, client := tests.NewMiniRedisClient(t)
+	q := NewQueue(client, int64(math.MaxInt))
+
+	for i := range 25 {
+		ok, err := q.TryPush(context.Background(), tests.NewJob("max-"+strconv.Itoa(i), "python", "pending"))
+		if err != nil || !ok {
+			t.Fatalf("expected push %d to succeed at max capacity: ok=%v err=%v", i, ok, err)
+		}
+	}
+	qLen, err := q.Len(context.Background())
+	if err != nil || qLen != 25 {
+		t.Fatalf("expected queue len 25, got %d err=%v", qLen, err)
 	}
 }

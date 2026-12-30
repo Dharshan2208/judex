@@ -18,34 +18,24 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-func main() {
-	cfg, err := config.Load()
-	if err != nil {
-		logutil.Init("api", 0)
-		logutil.Fatal(context.Background(), "failed to load configuration", "error", err)
+type apiStore interface {
+	handler.JobWriter
+	handler.JobReader
+}
+
+type apiQueue interface {
+	handler.JobEnqueuer
+	handler.QueueInspector
+}
+
+func newMux(cfg config.APIConfig, jobStore apiStore, jobQueue apiQueue, stats handler.StatsCounter, ratelimiter middleware.RateLimiter) *http.ServeMux {
+	loggingMW := middleware.LoggingWithTrustedProxies(cfg.TrustedProxies...)
+	corsMW := middleware.CORSWithOrigins(cfg.CORSAllowedOrigins)
+
+	submitHandler := http.Handler(http.HandlerFunc(handler.SubmitHandler(jobStore, jobQueue, stats)))
+	if cfg.RateLimitEnabled && ratelimiter != nil {
+		submitHandler = middleware.RateLimit(ratelimiter, cfg.TrustedProxies...)(submitHandler)
 	}
-	logutil.Init("api", cfg.LogLevel)
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	redisClient, err := redisclient.New(ctx, cfg.Redis)
-	if err != nil {
-		logutil.Fatal(ctx, "failed to initialize Redis client", "error", err)
-	}
-
-	jobStore := store.NewRedisStore(redisClient, cfg.Worker.JobTTL)
-	jobQueue := queue.NewQueue(redisClient, cfg.Worker.QueueCapacity)
-	stats := queue.NewStats(redisClient)
-	ratelimiter := limiter.NewRedisManager(
-		redisClient,
-		cfg.API.RateLimitCapacity,
-		cfg.API.RateLimitRefillRate,
-		cfg.API.RateLimitTTL,
-	)
-
-	loggingMW := middleware.LoggingWithTrustedProxies(cfg.API.TrustedProxies...)
-	corsMW := middleware.CORSWithOrigins(cfg.API.CORSAllowedOrigins)
 
 	mux := http.NewServeMux()
 	mux.Handle("/judex/metrics", promhttp.Handler())
@@ -54,11 +44,7 @@ func main() {
 		middleware.RequestID(
 			loggingMW(
 				middleware.PrometheusMetrics(
-					corsMW(
-						middleware.RateLimit(ratelimiter, cfg.API.TrustedProxies...)(
-							http.HandlerFunc(handler.SubmitHandler(jobStore, jobQueue, stats)),
-						),
-					),
+					corsMW(submitHandler),
 				),
 			),
 		),
@@ -87,6 +73,43 @@ func main() {
 			),
 		),
 	)
+
+	return mux
+}
+
+func main() {
+	cfg, err := config.Load()
+	if err != nil {
+		logutil.Init("api", 0)
+		logutil.Fatal(context.Background(), "failed to load configuration", "error", err)
+	}
+	logutil.Init("api", cfg.LogLevel)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	redisClient, err := redisclient.New(ctx, cfg.Redis)
+	if err != nil {
+		logutil.Fatal(ctx, "failed to initialize Redis client", "error", err)
+	}
+
+	jobStore := store.NewRedisStore(redisClient, cfg.Worker.JobTTL)
+	jobQueue := queue.NewQueue(redisClient, cfg.Worker.QueueCapacity)
+	stats := queue.NewStats(redisClient)
+
+	var ratelimiter middleware.RateLimiter
+	if cfg.API.RateLimitEnabled {
+		ratelimiter = limiter.NewRedisManager(
+			redisClient,
+			cfg.API.RateLimitCapacity,
+			cfg.API.RateLimitRefillRate,
+			cfg.API.RateLimitTTL,
+		)
+	} else {
+		logutil.Warn(ctx, "rate limiter disabled")
+	}
+
+	mux := newMux(cfg.API, jobStore, jobQueue, stats, ratelimiter)
 
 	srv := &http.Server{
 		Addr:              cfg.API.Addr,

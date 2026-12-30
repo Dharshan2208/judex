@@ -2,6 +2,7 @@ package config
 
 import (
 	"log/slog"
+	"math"
 	"testing"
 	"time"
 )
@@ -19,6 +20,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.Worker.Count != 4 || cfg.Worker.QueueCapacity != 1000 {
 		t.Fatalf("unexpected worker defaults: %+v", cfg.Worker)
+	}
+	if !cfg.API.RateLimitEnabled {
+		t.Fatalf("expected RateLimitEnabled default true")
 	}
 	if cfg.Sandbox.MemoryBytes != 256*1024*1024 || cfg.Sandbox.NanoCPUs != 1e9 || cfg.Sandbox.PidsLimit != 64 {
 		t.Fatalf("unexpected sandbox defaults: %+v", cfg.Sandbox)
@@ -59,6 +63,23 @@ func TestLoadOverridesAndValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("benchmark_overrides", func(t *testing.T) {
+		t.Setenv("RATE_LIMIT_ENABLED", "false")
+		t.Setenv("RATE_LIMIT_CAPACITY", "0")
+		t.Setenv("QUEUE_CAPACITY", "max")
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("load benchmark overrides: %v", err)
+		}
+		if cfg.API.RateLimitEnabled {
+			t.Fatalf("expected RateLimitEnabled false")
+		}
+		if cfg.Worker.QueueCapacity != int64(math.MaxInt) {
+			t.Fatalf("expected max queue capacity %d, got %d", int64(math.MaxInt), cfg.Worker.QueueCapacity)
+		}
+	})
+
 	t.Run("invalid_values", func(t *testing.T) {
 		badCases := []struct {
 			key string
@@ -66,6 +87,7 @@ func TestLoadOverridesAndValidation(t *testing.T) {
 		}{
 			{"LOG_LEVEL", "verbose"},
 			{"REDIS_DB", "-1"},
+			{"RATE_LIMIT_ENABLED", "maybe"},
 			{"WORKER_COUNT", "0"},
 			{"QUEUE_CAPACITY", "abc"},
 			{"TRUSTED_PROXIES", "not-a-cidr"},

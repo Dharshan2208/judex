@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/netip"
 	"os"
 	"strconv"
@@ -33,6 +34,7 @@ type APIConfig struct {
 	Addr                string
 	TrustedProxies      []netip.Prefix
 	CORSAllowedOrigins  string
+	RateLimitEnabled    bool
 	RateLimitCapacity   float64
 	RateLimitRefillRate float64
 	RateLimitTTL        time.Duration
@@ -98,6 +100,10 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("TRUSTED_PROXIES: %w", err)
 	}
 
+	rlEnabled, err := envBool("RATE_LIMIT_ENABLED", true)
+	if err != nil {
+		return Config{}, err
+	}
 	rlCap, err := envFloat("RATE_LIMIT_CAPACITY", 10)
 	if err != nil {
 		return Config{}, err
@@ -132,7 +138,7 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	queueCapacity, err := envInt64("QUEUE_CAPACITY", 1000)
+	queueCapacity, err := envQueueCapacity("QUEUE_CAPACITY", 1000)
 	if err != nil {
 		return Config{}, err
 	}
@@ -190,6 +196,7 @@ func Load() (Config, error) {
 			Addr:                envOrDefault("API_ADDR", ":8080"),
 			TrustedProxies:      trustedProxies,
 			CORSAllowedOrigins:  envOrDefault("CORS_ALLOWED_ORIGINS", "*"),
+			RateLimitEnabled:    rlEnabled,
 			RateLimitCapacity:   rlCap,
 			RateLimitRefillRate: rlRefill,
 			RateLimitTTL:        rlTTL,
@@ -229,14 +236,16 @@ func Load() (Config, error) {
 }
 
 func (c Config) validate() error {
-	if c.API.RateLimitCapacity <= 0 {
-		return fmt.Errorf("RATE_LIMIT_CAPACITY must be > 0, got %v", c.API.RateLimitCapacity)
-	}
-	if c.API.RateLimitRefillRate <= 0 {
-		return fmt.Errorf("RATE_LIMIT_REFILL_RATE must be > 0, got %v", c.API.RateLimitRefillRate)
-	}
-	if c.API.RateLimitTTL <= 0 {
-		return fmt.Errorf("RATE_LIMIT_TTL must be > 0, got %s", c.API.RateLimitTTL)
+	if c.API.RateLimitEnabled {
+		if c.API.RateLimitCapacity <= 0 {
+			return fmt.Errorf("RATE_LIMIT_CAPACITY must be > 0, got %v", c.API.RateLimitCapacity)
+		}
+		if c.API.RateLimitRefillRate <= 0 {
+			return fmt.Errorf("RATE_LIMIT_REFILL_RATE must be > 0, got %v", c.API.RateLimitRefillRate)
+		}
+		if c.API.RateLimitTTL <= 0 {
+			return fmt.Errorf("RATE_LIMIT_TTL must be > 0, got %s", c.API.RateLimitTTL)
+		}
 	}
 	if c.Worker.Count <= 0 {
 		return fmt.Errorf("WORKER_COUNT must be > 0, got %d", c.Worker.Count)
@@ -294,6 +303,29 @@ func envInt(key string, fallback int) (int, error) {
 		return 0, fmt.Errorf("%s: %w", key, err)
 	}
 	return v, nil
+}
+
+func envBool(key string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", key, err)
+	}
+	return v, nil
+}
+
+func envQueueCapacity(key string, fallback int64) (int64, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	if strings.EqualFold(raw, "max") {
+		return int64(math.MaxInt), nil
+	}
+	return envInt64(key, fallback)
 }
 
 func envInt64(key string, fallback int64) (int64, error) {
